@@ -14,7 +14,9 @@ package bentoads
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"net"
 	"os"
 	"reflect"
 	"strconv"
@@ -23,11 +25,18 @@ import (
 	"time"
 
 	"cloud.google.com/go/civil"
-	adsLib "github.com/nepionic/go-ads/v3"
+	"github.com/nepionic/go-ads/v3/adsclient"
 	"github.com/nepionic/go-ads/v3/ams"
+	"github.com/nepionic/go-ads/v3/amsrouter"
+	"github.com/nepionic/go-ads/v3/plc"
 )
 
 const fb = "Main.fbTypeTest."
+
+// ctl is where the tester project keeps its seed controls: Main.nSeed (ULINT),
+// which every test FB derives its outputs from, and Main.bAutoMode, which makes
+// the PLC increment nSeed by itself.
+const ctl = "Main."
 
 type plcEnv struct {
 	ip, netID string
@@ -81,30 +90,45 @@ func integrationEnv(t *testing.T) plcEnv {
 	return e
 }
 
-// controlSession opens a plain go-ads session used to drive the PLC, and
-// restores nSeed and bAutoMode when the test ends.
-func controlSession(t *testing.T, e plcEnv) *adsLib.Session {
+// controlSession opens a plain go-ads Runtime used to drive the PLC, and
+// restores nSeed and bAutoMode when the test ends. In peer mode it joins the
+// same shared in-process AMS router the input under test uses: a second router
+// to the PLC would take over the first one's link.
+func controlSession(t *testing.T, e plcEnv) *plc.RuntimeService {
 	t.Helper()
-	target, err := ams.NewAddress(e.netID, ams.Port(e.port))
+	netID, err := ams.ParseNetID(e.netID)
 	if err != nil {
 		t.Fatal(err)
 	}
-	var opts []adsLib.Option
-	if e.local {
-		opts = append(opts, adsLib.WithLocalMode())
-	}
-	// NewSession's context bounds the session's lifetime; only Connect is timed.
-	sess, err := adsLib.NewSession(context.Background(), adsLib.Endpoint{Host: e.ip, Port: 48898, Target: target}, opts...)
-	if err != nil {
-		t.Fatalf("control session: %v", err)
-	}
-	t.Cleanup(func() { _ = sess.Close() })
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	if err := sess.Connect(ctx); err != nil {
+	var conn *adsclient.Connection
+	if e.local {
+		conn, err = adsclient.New()
+	} else {
+		var r peerRouter
+		var release func()
+		r, release, err = peers.acquire(ctx, peerCfg{
+			url: "ams://" + net.JoinHostPort(e.ip, "48898"), host: e.ip, targetNetID: netID,
+		}, nil)
+		if errors.Is(err, amsrouter.ErrTakeover) {
+			t.Skipf("peer mode needs a host without a TwinCAT router: %v", err)
+		}
+		if err != nil {
+			t.Fatalf("control router: %v", err)
+		}
+		t.Cleanup(release)
+		conn, err = r.NewClient()
+	}
+	if err != nil {
+		t.Fatalf("control connection: %v", err)
+	}
+	sess, err := plc.Connect(ctx, conn.System(netID).Port(ams.Port(e.port)))
+	if err != nil {
 		t.Fatalf("control connect: %v", err)
 	}
-	saved, err := sess.ReadValues(ctx, []string{fb + "nSeed", fb + "bAutoMode"})
+	t.Cleanup(func() { _ = sess.Close() })
+	saved, err := sess.ReadValues(ctx, []string{ctl + "nSeed", ctl + "bAutoMode"})
 	if err != nil {
 		t.Fatalf("read seed state: %v", err)
 	}
@@ -119,19 +143,19 @@ func controlSession(t *testing.T, e plcEnv) *adsLib.Session {
 // setSeed stops auto-increment, writes nSeed, and waits until both the write
 // (nSeed reads back) and a PLC cycle with it (nUdintVar, derived from nSeed)
 // are visible.
-func setSeed(t *testing.T, sess *adsLib.Session, seed uint32) {
+func setSeed(t *testing.T, sess *plc.RuntimeService, seed uint32) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	if err := sess.WriteValue(ctx, fb+"bAutoMode", false); err != nil {
+	if err := sess.WriteValue(ctx, ctl+"bAutoMode", false); err != nil {
 		t.Fatalf("write bAutoMode: %v", err)
 	}
-	if err := sess.WriteValue(ctx, fb+"nSeed", seed); err != nil {
+	if err := sess.WriteValue(ctx, ctl+"nSeed", uint64(seed)); err != nil {
 		t.Fatalf("write nSeed: %v", err)
 	}
 	for ctx.Err() == nil {
-		v, err := sess.ReadValues(ctx, []string{fb + "nSeed", fb + "nUdintVar"})
-		if err == nil && v[fb+"nSeed"] == seed && v[fb+"nUdintVar"] == seed {
+		v, err := sess.ReadValues(ctx, []string{ctl + "nSeed", fb + "nUdintVar"})
+		if err == nil && v[ctl+"nSeed"] == uint64(seed) && v[fb+"nUdintVar"] == seed {
 			if os.Getenv("ADS_TEST_TRACE") != "" {
 				t.Logf("%s seed %d applied", time.Now().Format("05.000"), seed)
 			}

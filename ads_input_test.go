@@ -9,8 +9,8 @@ import (
 	"testing"
 	"time"
 
-	adsLib "github.com/nepionic/go-ads/v3"
 	"github.com/nepionic/go-ads/v3/ams"
+	"github.com/nepionic/go-ads/v3/plc"
 	"go.opentelemetry.io/otel/codes"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
@@ -106,9 +106,9 @@ func TestADSReadSpan_FatalErrorNoValues(t *testing.T) {
 func TestADSReadSpan_PartialBatchErrorStillReturnsStatusOK(t *testing.T) {
 	tracer, sr := newTestTracer()
 	_, span := startADSReadSpan(context.Background(), tracer, "1.2.3.4.1.1", "1.2.3.4", 851, 3)
-	batchErr := &adsLib.BatchError{
+	batchErr := &plc.BatchError{
 		Op: "read", Requested: 3, Succeeded: 2,
-		Items: []adsLib.BatchItemError{{Symbol: "MAIN.x"}},
+		Items: []plc.BatchItemError{{Symbol: "MAIN.x"}},
 	}
 	finishADSReadSpan(span, 2, batchErr)
 
@@ -130,9 +130,9 @@ func TestADSReadSpan_PartialBatchErrorStillReturnsStatusOK(t *testing.T) {
 func TestADSReadSpan_BatchErrorNoValuesReturnedFailsSpan(t *testing.T) {
 	tracer, sr := newTestTracer()
 	_, span := startADSReadSpan(context.Background(), tracer, "1.2.3.4.1.1", "1.2.3.4", 851, 2)
-	batchErr := &adsLib.BatchError{
+	batchErr := &plc.BatchError{
 		Op: "read", Requested: 2, Succeeded: 0,
-		Items: []adsLib.BatchItemError{{Symbol: "MAIN.x"}, {Symbol: "MAIN.y"}},
+		Items: []plc.BatchItemError{{Symbol: "MAIN.x"}, {Symbol: "MAIN.y"}},
 	}
 	finishADSReadSpan(span, 0, batchErr)
 
@@ -323,51 +323,30 @@ func TestConcurrentClose(t *testing.T) {
 	wg.Wait()
 }
 
-// onADSDisconnect/onADSReconnect back go-ads's WithOnDisconnect/WithOnReconnect
-// callbacks, which must never block. There is no PLC here to drive an actual
-// disconnect/reconnect, and the public service.Metrics API exposes no way to
-// read a counter back, so this only checks the wiring itself: the methods
-// exist on the input, are safe to call directly (nil-safe counters, no
-// panics), and return immediately.
-func TestADSDisconnectReconnectCallbacks_DoNotBlock(t *testing.T) {
-	in := parseTestInput(t, minimalConfig)
-
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		in.onADSDisconnect()
-		in.onADSReconnect()
-		in.onADSDisconnect()
-		in.onADSReconnectAttempt(1, errors.New("dial failed"))
-	}()
-	select {
-	case <-done:
-	case <-time.After(time.Second):
-		t.Fatal("onADSDisconnect/onADSReconnect/onADSReconnectAttempt blocked")
-	}
-}
-
-// TestADSHealthCallbacks_DoNotBlock is TestADSDisconnectReconnectCallbacks_DoNotBlock
-// for the Step 3 callbacks: PLC and notification health has the same
-// constraints (go-ads calls these from its own goroutine) and the same lack
-// of a way to read a metric back through the public service.Metrics API, so
-// this checks the wiring only.
-func TestADSHealthCallbacks_DoNotBlock(t *testing.T) {
+// onRuntimeEnded and the runtime-state callback run from ReadBatch and from
+// go-ads's own goroutine; neither may block. The public service.Metrics API
+// exposes no way to read a counter back, so this checks the wiring and the
+// state it leaves: the next Connect is counted as a reconnect.
+func TestRuntimeEndAndStateCallbacks(t *testing.T) {
 	in := parseTestInput(t, minimalConfig)
 
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
 		in.onADSRuntimeStateChange(ams.StateRun, ams.StateConfig)
-		in.onADSSymbolVersionChanged(adsLib.ReasonSymbolVersionInvalid)
-		in.onADSNotificationDropped("MAIN.x")
-		in.onADSHeartbeatSilent()
 		in.setPLCState(ams.StateRun)
 	}()
 	select {
 	case <-done:
 	case <-time.After(time.Second):
-		t.Fatal("a Step 3 health callback blocked")
+		t.Fatal("a runtime-state callback blocked")
+	}
+
+	in.mu.Lock()
+	lost := in.lost
+	in.mu.Unlock()
+	if lost {
+		t.Fatal("lost set before any Runtime ended")
 	}
 }
 
@@ -375,13 +354,13 @@ func ptrTo[T any](v T) *T { return &v }
 
 func TestSymbolMetaFrom_Range(t *testing.T) {
 	t.Run("with range", func(t *testing.T) {
-		m := symbolMetaFrom(adsLib.SymbolView{DataType: "INT", Length: 2, RangeMin: ptrTo(int64(-10)), RangeMax: ptrTo(int64(10))})
+		m := symbolMetaFrom(plc.SymbolView{DataType: "INT", Length: 2, RangeMin: ptrTo(int64(-10)), RangeMax: ptrTo(int64(10))})
 		if m.rangeMin == nil || m.rangeMax == nil || *m.rangeMin != -10 || *m.rangeMax != 10 {
 			t.Errorf("rangeMin/rangeMax = %v/%v, want -10/10", m.rangeMin, m.rangeMax)
 		}
 	})
 	t.Run("without range", func(t *testing.T) {
-		m := symbolMetaFrom(adsLib.SymbolView{DataType: "INT", Length: 2})
+		m := symbolMetaFrom(plc.SymbolView{DataType: "INT", Length: 2})
 		if m.rangeMin != nil || m.rangeMax != nil {
 			t.Errorf("rangeMin/rangeMax = %v/%v, want nil/nil", m.rangeMin, m.rangeMax)
 		}

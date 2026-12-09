@@ -6,7 +6,7 @@ import (
 	"time"
 
 	"cloud.google.com/go/civil"
-	adsLib "github.com/nepionic/go-ads/v3"
+	"github.com/nepionic/go-ads/v3/plc"
 	"github.com/warpstreamlabs/bento/public/bloblang"
 
 	// Registers the ts_* and parse_duration methods the mapping below uses.
@@ -52,8 +52,8 @@ func TestToBento(t *testing.T) {
 // (struct member, array element) positions -- mode must thread through
 // toBento's recursive calls unchanged.
 func TestToBentoEnum(t *testing.T) {
-	declared := adsLib.Enum{Value: 2, Name: "Running"}
-	undeclared := adsLib.Enum{Value: 99}
+	declared := plc.Enum{Value: 2, Name: "Running"}
+	undeclared := plc.Enum{Value: 99}
 
 	tests := []struct {
 		name string

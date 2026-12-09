@@ -6,8 +6,9 @@ import (
 	"fmt"
 	"testing"
 
-	adsLib "github.com/nepionic/go-ads/v3"
+	"github.com/nepionic/go-ads/v3/adsclient"
 	"github.com/nepionic/go-ads/v3/ams"
+	"github.com/nepionic/go-ads/v3/plc"
 )
 
 // TestClassifyReadError pins each bounded reason to the error shape it is
@@ -67,7 +68,7 @@ func TestClassifyReadError(t *testing.T) {
 		},
 		{
 			name: "go-ads' own disconnected sentinel falls back to other",
-			err:  adsLib.ErrDisconnected,
+			err:  adsclient.ErrDisconnected,
 			want: readErrorOther,
 		},
 	}
@@ -136,5 +137,30 @@ func TestAllReadErrorReasons_CoversWhatClassifyReturns(t *testing.T) {
 		if !seen {
 			t.Errorf("allReadErrorReasons is missing %q", reason)
 		}
+	}
+}
+
+func TestClassifyRuntimeEnd(t *testing.T) {
+	cases := []struct {
+		name string
+		err  error
+		want string
+	}{
+		{"nil", nil, runtimeEndOther},
+		{"closed", plc.ErrClosed, runtimeEndClosed},
+		{"download", fmt.Errorf("runtime: %w", plc.ErrSymbolsChanged), runtimeEndSymbolsChanged},
+		{"restart", fmt.Errorf("runtime: %w", plc.ErrPLCRestarted), runtimeEndPLCRestarted},
+		{"silent link wraps disconnected", fmt.Errorf("%w: %w", adsclient.ErrLinkSilent, adsclient.ErrDisconnected), runtimeEndLinkSilent},
+		{"no route (peer link down)", fmt.Errorf("read: %w", ams.ErrNoRoute), runtimeEndNoRoute},
+		{"disconnected", adsclient.ErrDisconnected, runtimeEndDisconnected},
+		{"transport closed", adsclient.ErrTransportClosed, runtimeEndDisconnected},
+		{"unknown", errors.New("boom"), runtimeEndOther},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			if got := classifyRuntimeEnd(c.err); got != c.want {
+				t.Errorf("classifyRuntimeEnd(%v) = %q, want %q", c.err, got, c.want)
+			}
+		})
 	}
 }

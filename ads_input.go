@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/netip"
 	"regexp"
 	"strconv"
@@ -15,8 +16,9 @@ import (
 	"sync"
 	"time"
 
-	adsLib "github.com/nepionic/go-ads/v3"
+	"github.com/nepionic/go-ads/v3/adsclient"
 	"github.com/nepionic/go-ads/v3/ams"
+	"github.com/nepionic/go-ads/v3/plc"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/trace"
@@ -74,7 +76,7 @@ func (h *bentoLogHandler) WithGroup(_ string) slog.Handler { return h }
 func slogLevelFromString(level string) slog.Level {
 	switch level {
 	case "trace":
-		return adsLib.LevelTrace
+		return plc.LevelTrace
 	case "debug":
 		return slog.LevelDebug
 	case "info":
@@ -108,7 +110,7 @@ type symbolMeta struct {
 }
 
 // symbolMetaFrom extracts the fields makeMessage needs from a SymbolView.
-func symbolMetaFrom(v adsLib.SymbolView) symbolMeta {
+func symbolMetaFrom(v plc.SymbolView) symbolMeta {
 	return symbolMeta{
 		dataType: v.DataType, baseType: v.BaseTypeName(), size: v.Length,
 		rangeMin: v.RangeMin, rangeMax: v.RangeMax,
@@ -154,12 +156,14 @@ func createSymbolList(s []string, defaultCycleTime int, defaultMaxDelay int) []p
 }
 
 type adsCommInput struct {
-	targetIP         string
-	targetAMS        string
-	targetPort       int
-	runtimePort      int
-	hostAMS          string
-	hostPort         int
+	targetIP    string
+	targetAMS   string
+	targetNetID ams.NetID
+	targetPort  int
+	runtimePort int
+	// hostNetID is the in-process AMS router's Net ID in peer mode; zero is
+	// "auto" (derived from the local IP that reaches targetIP).
+	hostNetID        ams.NetID
 	readType         string
 	cycleTime        int
 	maxDelay         int
@@ -167,14 +171,25 @@ type adsCommInput struct {
 	requestTimeout   time.Duration
 	log              *service.Logger
 	symbols          []plcSymbol
-	notificationChan chan *adsLib.Update
+	notificationChan chan plc.Update
 	transmissionMode ams.TransMode
 
 	// mu guards handler. Bento calls Connect and ReadBatch from one goroutine
 	// and Close from another, so readers take a snapshot via session() and
 	// never touch the field directly.
 	mu      sync.Mutex
-	handler *adsLib.Session
+	handler *plc.RuntimeService
+
+	// peer is the shared in-process AMS router (peer mode only), acquired on the
+	// first Connect and kept across reconnects until Close calls releasePeer:
+	// the router redials a dropped PLC link by itself. Guarded by mu.
+	peer        peerRouter
+	releasePeer func()
+
+	// lost is set when a Runtime ended and cleared by the next successful
+	// Connect; it tells a reconnect (and a failed reconnect) from the first
+	// connect. Guarded by mu.
+	lost bool
 
 	// Shutdown signal — closed once by Close() to unblock ReadBatchNotification.
 	// Created in the constructor and never reassigned.
@@ -200,11 +215,14 @@ type adsCommInput struct {
 
 	adsLogger *slog.Logger
 
-	// disconnects/reconnects count go-ads's own WithOnDisconnect/WithOnReconnect
-	// callbacks. go-ads already logs both events itself (via adsLogger above),
-	// so these add metrics only, no extra log lines.
+	// go-ads is fail-fast: a lost connection, a PLC restart or a program
+	// download ends the Runtime, and Bento's own retry calls Connect again.
+	// disconnects counts the Runtime ends, reconnects the Connects that succeed
+	// after one, and runtimeEnds labels each end with its cause
+	// (classifyRuntimeEnd).
 	disconnects *service.MetricCounter
 	reconnects  *service.MetricCounter
+	runtimeEnds *service.MetricCounter
 
 	// adsConnected is the current transport state (1 connected, 0 not), as
 	// opposed to disconnects/reconnects above which count the transitions.
@@ -212,10 +230,10 @@ type adsCommInput struct {
 	// cannot express "down right now".
 	adsConnected *service.MetricGauge
 
-	// reconnectFailures counts go-ads's WithOnReconnectAttempt callback: a
-	// reconnect-loop iteration that failed (err != nil). The incident this was
-	// added for saw repeated SumRead timeouts with no disconnect ever declared,
-	// so this and the read metrics below are what would have moved instead.
+	// reconnectFailures counts the Connects that fail after a Runtime ended (a
+	// failed first connect is not a reconnect). The incident this was added for
+	// saw repeated SumRead timeouts with no disconnect ever declared, so this and
+	// the read metrics below are what would have moved instead.
 	reconnectFailures *service.MetricCounter
 
 	// reads/readErrors/symbolsFailed instrument ReadBatchPull (readType:
@@ -228,21 +246,21 @@ type adsCommInput struct {
 	symbolsFailed   *service.MetricCounter
 	lastReadSuccess *service.MetricGauge
 
-	// plcRunning/plcState track the PLC runtime state, set from Session.Info()
+	// plcRunning/plcState track the PLC runtime state, set from Info()
 	// right after Connect and kept current via go-ads's
 	// WithOnRuntimeStateChange. plcState is the numeric ams.State value --
 	// see the README's metrics table for what each number means.
 	plcRunning *service.MetricGauge
 	plcState   *service.MetricGauge
 
-	// symbolVersionChanges/notificationsDropped/heartbeatSilences back go-ads's
-	// WithOnSymbolVersionChanged/WithOnNotificationDropped/WithOnHeartbeatSilent.
-	// No symbol label on notificationsDropped: one series per symbol would grow
-	// with the configured symbol list, for a signal ("something is being
-	// dropped") that does not need per-symbol detail to act on.
+	// symbolVersionChanges counts the Runtime ends caused by a program download
+	// (plc.ErrSymbolsChanged). notificationsDropped adds up Update.Dropped, the
+	// samples lost before an update reached this input. No symbol label on
+	// notificationsDropped: one series per symbol would grow with the configured
+	// symbol list, for a signal ("something is being dropped") that does not
+	// need per-symbol detail to act on.
 	symbolVersionChanges *service.MetricCounter
 	notificationsDropped *service.MetricCounter
-	heartbeatSilences    *service.MetricCounter
 
 	// tracer and readLatency instrument the PLC read itself (interval mode
 	// only); see ReadBatchPull.
@@ -253,28 +271,32 @@ type adsCommInput struct {
 var adsConf = service.NewConfigSpec().
 	Summary("Creates an input that reads data from Beckhoff PLCs using ADS protocol. Based on benthosADS by Daniel Helmersson.").
 	Description("This input plugin enables Bento to read data directly from Beckhoff PLCs using the ADS protocol. " +
-		"Configure the plugin by specifying the PLC's IP address, runtime port, target AMS net ID, etc.").
-	Field(service.NewStringField("targetIP").Description("IP address of the Beckhoff PLC.")).
-	Field(service.NewStringField("targetAMS").Description("Target AMS net ID.")).
-	Field(service.NewIntField("targetPort").Description("TCP port of the PLC ADS gateway.").Default(48898)).
+		"Configure the plugin by specifying the PLC's IP address, runtime port, target AMS net ID, etc. " +
+		"With localMode the input goes through the AMS router on this machine (TwinCAT). Otherwise (peer mode) it runs an AMS router " +
+		"inside the process, which dials the PLC's AMS router at targetIP:targetPort; every ads input in the process shares that " +
+		"router, with one link per PLC, so several inputs may read the same PLC or several PLCs.").
+	Field(service.NewStringField("targetIP").Description("Address of the PLC's AMS router (peer mode). Not used with localMode.")).
+	Field(service.NewStringField("targetAMS").Description("AMS Net ID of the PLC runtime's system.")).
+	Field(service.NewIntField("targetPort").Description("TCP port of the PLC's AMS router (peer mode).").Default(48898)).
 	Field(service.NewIntField("runtimePort").Description("Target runtime port. 851 for TwinCAT 3 (PLC1), 801 for TwinCAT 2.").Default(851)).
-	Field(service.NewStringField("hostAMS").Description("Local AMS net ID. 'auto' derives it from the outbound TCP source IP.").Default("auto")).
-	Field(service.NewIntField("hostPort").Description("AMS source port used in protocol headers. Any arbitrary value works.").Default(10500)).
+	Field(service.NewStringField("hostAMS").Description("AMS Net ID of the in-process AMS router (peer mode): the PLC's route must name it. " +
+		"'auto' derives it from the local IPv4 address that reaches targetIP, plus .1.1. One per process: every ads input in peer mode " +
+		"must give the same value, or 'auto'. Not used with localMode, where the TwinCAT router grants the address.").Default("auto")).
 	Field(service.NewStringField("readType").Description("Read type, interval or notification (default).").Default("notification")).
 	Field(service.NewIntField("maxDelay").Description("Max delay time after value change before PLC should send message, in milliseconds.").Default(100)).
 	Field(service.NewIntField("cycleTime").Description("Requested read interval for PLC to scan for changes (notification mode), in milliseconds.").Default(1000)).
 	Field(service.NewIntField("intervalTime").Description("Interval between reads in milliseconds for interval read type.").Default(1000)).
 	Field(service.NewStringField("logLevel").Description("go-ads log level: trace, debug, info, warn, error, or disabled. " +
-		"disabled drops everything, including reconnect failures, the PLC leaving RUN and heartbeat loss, so it is " +
+		"disabled drops everything, including link loss, the PLC leaving RUN and restart detection, so it is " +
 		"rarely what you want; records are also subject to Bento's own logger.level.").Default("warn")).
 	Field(service.NewIntField("requestTimeout").Description("Timeout for individual ADS requests in milliseconds.").Default(5000)).
 	Field(service.NewStringField("transmissionMode").Description("Notification transmission mode: serverOnChange (default), serverCycle, serverOnChange2, serverCycle2.").Default("serverOnChange")).
-	Field(service.NewStringField("routeUsername").Description("Username for UDP route registration on the PLC. If set with routePassword, a route will be registered before connecting.").Default("")).
+	Field(service.NewStringField("routeUsername").Description("Username for UDP route registration on the PLC (peer mode). If set with routePassword, the route is registered when the PLC has none for hostAMS, on the first connect and on every redial of the link.").Default("")).
 	Field(service.NewStringField("routePassword").Description("Password for UDP route registration on the PLC.").Default("")).
 	Field(service.NewStringField("routeHostAddress").Description("The address the PLC should use to reach this client. Auto-detected from outbound connection if empty.").Default("")).
 	Field(service.NewBoolField("loadSymbols").Description("Download the full symbol and datatype table from the PLC on connect. Required for struct and array symbols. May cause a brief real-time jitter on the PLC; use with care on large programs.").Default(false)).
 	Field(service.NewStringEnumField("enums", "number", "name", "both").Description("How an enum value renders in the message body. 'number' is its declared integer value (default, unchanged from before go-ads decoded enums at all). 'name' is its declared constant name, or the number for a value the PLC holds that the enum doesn't declare. 'both' is {\"name\": ..., \"value\": ...}, name omitted when unknown.").Default("number")).
-	Field(service.NewBoolField("localMode").Description("Connect through the TwinCAT router on this machine (127.0.0.1) and let it assign the local AMS address, instead of using a route. Use for a runtime on the same host, e.g. a usermode runtime; targetAMS is still the runtime's own NetID.").Default(false).Advanced()).
+	Field(service.NewBoolField("localMode").Description("Connect through the AMS router on this machine (TwinCAT: 127.0.0.1:48898 on Windows; the AMS router socket on Linux) and let it assign the local AMS address, instead of the in-process router. Use for a runtime on the same host, or a remote PLC the TwinCAT router here already has a route to; targetAMS is the runtime's NetID. Required on a host where TwinCAT's router runs: peer mode would take over its link.").Default(false).Advanced()).
 	Field(service.NewStringListField("symbols").Description("Symbols to read. Format: 'MAIN.var' or 'MAIN.var:maxDelayMs:cycleTimeMs'. " +
 		"Examples: 'MAIN.counter', '.globalCounter', 'MAIN.var:50:100'"))
 
@@ -309,7 +331,8 @@ func adsCommInputFromConfig(conf *service.ParsedConfig, mgr *service.Resources) 
 	if addr, perr := netip.ParseAddr(targetIP); perr != nil || !addr.Is4() {
 		return nil, fmt.Errorf("targetIP: %q is not a valid IPv4 address", targetIP)
 	}
-	if _, err = ams.ParseNetID(targetAMS); err != nil {
+	targetNetID, err := ams.ParseNetID(targetAMS)
+	if err != nil {
 		return nil, fmt.Errorf("targetAMS: %w", err)
 	}
 
@@ -330,18 +353,11 @@ func adsCommInputFromConfig(conf *service.ParsedConfig, mgr *service.Resources) 
 	if err != nil {
 		return nil, err
 	}
+	var hostNetID ams.NetID
 	if hostAMS != "auto" && hostAMS != "" {
-		if _, err = ams.ParseNetID(hostAMS); err != nil {
+		if hostNetID, err = ams.ParseNetID(hostAMS); err != nil {
 			return nil, fmt.Errorf("hostAMS: %w", err)
 		}
-	}
-
-	hostPort, err := conf.FieldInt("hostPort")
-	if err != nil {
-		return nil, err
-	}
-	if hostPort < 0 || hostPort > 65535 {
-		return nil, fmt.Errorf("hostPort %d out of range 0–65535", hostPort)
 	}
 
 	readType, err := conf.FieldString("readType")
@@ -420,10 +436,10 @@ func adsCommInputFromConfig(conf *service.ParsedConfig, mgr *service.Resources) 
 	m := &adsCommInput{
 		targetIP:         targetIP,
 		targetAMS:        targetAMS,
+		targetNetID:      targetNetID,
 		targetPort:       targetPort,
 		runtimePort:      runtimePort,
-		hostAMS:          hostAMS,
-		hostPort:         hostPort,
+		hostNetID:        hostNetID,
 		readType:         readType,
 		maxDelay:         maxDelay,
 		cycleTime:        cycleTime,
@@ -431,7 +447,7 @@ func adsCommInputFromConfig(conf *service.ParsedConfig, mgr *service.Resources) 
 		log:              mgr.Logger(),
 		intervalTime:     time.Duration(intervalTimeInt) * time.Millisecond,
 		requestTimeout:   time.Duration(requestTimeoutInt) * time.Millisecond,
-		notificationChan: make(chan *adsLib.Update, 4096),
+		notificationChan: make(chan plc.Update, 4096),
 		done:             make(chan struct{}),
 		transmissionMode: transmissionMode,
 		loadSymbols:      loadSymbols,
@@ -443,6 +459,7 @@ func adsCommInputFromConfig(conf *service.ParsedConfig, mgr *service.Resources) 
 		adsLogger:        adsLogger,
 		disconnects:      mgr.Metrics().NewCounter("ads_disconnects"),
 		reconnects:       mgr.Metrics().NewCounter("ads_reconnects"),
+		runtimeEnds:      mgr.Metrics().NewCounter("ads_runtime_ends", "cause"),
 		tracer:           mgr.OtelTracer().Tracer(tracerName),
 		readLatency:      mgr.Metrics().NewTimer("ads_read_latency_ns"),
 
@@ -457,7 +474,6 @@ func adsCommInputFromConfig(conf *service.ParsedConfig, mgr *service.Resources) 
 		plcState:             mgr.Metrics().NewGauge("ads_plc_state"),
 		symbolVersionChanges: mgr.Metrics().NewCounter("ads_symbol_version_changes"),
 		notificationsDropped: mgr.Metrics().NewCounter("ads_notifications_dropped"),
-		heartbeatSilences:    mgr.Metrics().NewCounter("ads_heartbeat_silences"),
 	}
 
 	// Initialise every label series at zero so increase() can see the first
@@ -468,11 +484,14 @@ func adsCommInputFromConfig(conf *service.ParsedConfig, mgr *service.Resources) 
 	for _, reason := range allReadErrorReasons {
 		m.readErrors.Incr(0, reason)
 	}
+	for _, cause := range allRuntimeEndCauses {
+		m.runtimeEnds.Incr(0, cause)
+	}
 	// Unlabelled counters only get a series on their first Incr too, and these
 	// are the ones alerts watch (disconnects, reconnect failures, drops).
 	for _, c := range []*service.MetricCounter{
 		m.disconnects, m.reconnects, m.reconnectFailures, m.symbolsFailed,
-		m.symbolVersionChanges, m.notificationsDropped, m.heartbeatSilences,
+		m.symbolVersionChanges, m.notificationsDropped,
 	} {
 		c.Incr(0)
 	}
@@ -492,21 +511,42 @@ func init() {
 }
 
 // session returns the current handler, or nil when not connected.
-func (g *adsCommInput) session() *adsLib.Session {
+func (g *adsCommInput) session() *plc.RuntimeService {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	return g.handler
 }
 
 // dropSession clears handler if it is still sess and closes sess in the
-// background. It is a no-op if Close or a reconnect already replaced it.
-func (g *adsCommInput) dropSession(sess *adsLib.Session) {
+// background (which ends its Subscriptions and closes its Connection). It is a
+// no-op on the handler if Close or a reconnect already replaced it.
+func (g *adsCommInput) dropSession(sess *plc.RuntimeService) {
 	g.mu.Lock()
 	if g.handler == sess {
 		g.handler = nil
 	}
 	g.mu.Unlock()
 	go func() { _ = sess.Close() }()
+}
+
+// onRuntimeEnded records the end of sess (Done is closed) and drops it, so the
+// next ReadBatch returns ErrNotConnected and Bento calls Connect again. An end
+// caused by this input's own Close is not counted.
+func (g *adsCommInput) onRuntimeEnded(sess *plc.RuntimeService) {
+	err := sess.Err()
+	if !g.closed() {
+		g.log.Warnf("PLC runtime connection ended: %v", err)
+		g.disconnects.Incr(1)
+		g.runtimeEnds.Incr(1, classifyRuntimeEnd(err))
+		if errors.Is(err, plc.ErrSymbolsChanged) {
+			g.symbolVersionChanges.Incr(1)
+		}
+		g.adsConnected.Set(0)
+		g.mu.Lock()
+		g.lost = true
+		g.mu.Unlock()
+	}
+	g.dropSession(sess)
 }
 
 func (g *adsCommInput) closed() bool {
@@ -518,54 +558,66 @@ func (g *adsCommInput) closed() bool {
 	}
 }
 
-// onADSDisconnect and onADSReconnect back go-ads's WithOnDisconnect/
-// WithOnReconnect: go-ads invokes them from its own goroutine and they must
-// not block, which Incr/Set satisfy (go-ads already logs both events itself
-// via adsLogger).
-func (g *adsCommInput) onADSDisconnect() {
-	g.disconnects.Incr(1)
-	g.adsConnected.Set(0)
-}
-func (g *adsCommInput) onADSReconnect() {
-	g.reconnects.Incr(1)
-	g.adsConnected.Set(1)
-}
-
-// onADSReconnectAttempt backs go-ads's WithOnReconnectAttempt: one call per
-// reconnect-loop iteration that failed. Unlike onADSReconnect above, this is
-// not a transition the FSM settles into, so it does not touch adsConnected.
-func (g *adsCommInput) onADSReconnectAttempt(_ int, _ error) {
-	g.reconnectFailures.Incr(1)
-}
-
 // onADSRuntimeStateChange backs go-ads's WithOnRuntimeStateChange. from is
 // unused: the gauges only need where the PLC is now, not where it was.
 func (g *adsCommInput) onADSRuntimeStateChange(_, to ams.State) {
 	g.setPLCState(to)
 }
 
-// onADSSymbolVersionChanged backs go-ads's WithOnSymbolVersionChanged, fired
-// once per online-change detection (go-ads logs the event itself).
-func (g *adsCommInput) onADSSymbolVersionChanged(_ adsLib.Reason) {
-	g.symbolVersionChanges.Incr(1)
-}
-
-// onADSNotificationDropped backs go-ads's WithOnNotificationDropped. The
-// symbol name is deliberately not used as a label; see notificationsDropped's
-// doc comment.
-func (g *adsCommInput) onADSNotificationDropped(_ string) {
-	g.notificationsDropped.Incr(1)
-}
-
-// onADSHeartbeatSilent backs go-ads's WithOnHeartbeatSilent.
-func (g *adsCommInput) onADSHeartbeatSilent() {
-	g.heartbeatSilences.Incr(1)
-}
-
 // setPLCState sets both PLC-state gauges from one reading.
 func (g *adsCommInput) setPLCState(state ams.State) {
 	g.plcRunning.Set(plcRunningValue(state))
 	g.plcState.Set(int64(state))
+}
+
+// peerConfig is what this input asks of the shared in-process AMS router.
+func (g *adsCommInput) peerConfig() peerCfg {
+	return peerCfg{
+		url:              "ams://" + net.JoinHostPort(g.targetIP, strconv.Itoa(g.targetPort)),
+		host:             g.targetIP,
+		targetNetID:      g.targetNetID,
+		hostNetID:        g.hostNetID,
+		routeUsername:    g.routeUsername,
+		routePassword:    g.routePassword,
+		routeHostAddress: g.routeHostAddress,
+	}
+}
+
+// newConnection returns an undialled Connection: to the AMS router on this
+// machine in localMode, otherwise a client of the shared in-process router,
+// which this input joins on its first call and leaves in Close.
+func (g *adsCommInput) newConnection(ctx context.Context) (*adsclient.Connection, error) {
+	opts := []adsclient.ConnectionOption{adsclient.WithLogger(g.adsLogger)}
+	if g.requestTimeout > 0 {
+		opts = append(opts, adsclient.WithRequestTimeout(g.requestTimeout))
+	}
+	if g.localMode {
+		return adsclient.New(opts...)
+	}
+
+	g.mu.Lock()
+	r := g.peer
+	g.mu.Unlock()
+	if r == nil {
+		cfg := g.peerConfig()
+		if cfg.routeUsername != "" && cfg.routePassword != "" {
+			g.log.Infof("Route will be registered on %s if it has none", g.targetIP)
+		}
+		var release func()
+		var err error
+		if r, release, err = peers.acquire(ctx, cfg, g.adsLogger); err != nil {
+			return nil, err
+		}
+		g.mu.Lock()
+		if g.closed() {
+			g.mu.Unlock()
+			release()
+			return nil, service.ErrEndOfInput
+		}
+		g.peer, g.releasePeer = r, release
+		g.mu.Unlock()
+	}
+	return r.NewClient(opts...)
 }
 
 func (g *adsCommInput) Connect(ctx context.Context) error {
@@ -577,70 +629,44 @@ func (g *adsCommInput) Connect(ctx context.Context) error {
 	}
 
 	g.log.Infof("Creating new connection")
-
-	var connOpts []adsLib.Option
-	if g.adsLogger != nil {
-		connOpts = append(connOpts, adsLib.WithLogger(g.adsLogger))
+	err := g.connect(ctx)
+	g.mu.Lock()
+	lost := g.lost
+	if err == nil {
+		g.lost = false
 	}
-	// Registered once per Session below; go-ads calls these from its own
-	// goroutine on every disconnect/reconnect for that Session's lifetime
-	// (including internal reconnects), so this is not re-registered per
-	// reconnect.
-	connOpts = append(connOpts,
-		adsLib.WithOnDisconnect(g.onADSDisconnect),
-		adsLib.WithOnReconnect(g.onADSReconnect),
-		adsLib.WithOnReconnectAttempt(g.onADSReconnectAttempt),
-		adsLib.WithOnRuntimeStateChange(g.onADSRuntimeStateChange),
-		adsLib.WithOnSymbolVersionChanged(g.onADSSymbolVersionChanged),
-		adsLib.WithOnNotificationDropped(g.onADSNotificationDropped),
-		adsLib.WithOnHeartbeatSilent(g.onADSHeartbeatSilent),
-	)
-	if g.localMode {
-		connOpts = append(connOpts, adsLib.WithLocalMode())
-	}
-
-	if g.routeUsername != "" && g.routePassword != "" {
-		// An empty route name makes go-ads name the route after the callback
-		// IP itself (its own outbound source IP, or routeHostAddress below).
-		g.log.Infof("Route will be registered on PLC %s", g.targetIP)
-		connOpts = append(connOpts, adsLib.WithRoute("", g.routeUsername, g.routePassword))
-		if g.routeHostAddress != "" {
-			connOpts = append(connOpts, adsLib.WithHostIP(g.routeHostAddress))
+	g.mu.Unlock()
+	switch {
+	case err == nil:
+		g.adsConnected.Set(1)
+		if lost {
+			g.reconnects.Incr(1)
 		}
+	case lost && !errors.Is(err, service.ErrEndOfInput):
+		g.reconnectFailures.Incr(1)
 	}
+	return err
+}
 
-	target, err := ams.NewAddress(g.targetAMS, ams.Port(g.runtimePort))
+func (g *adsCommInput) connect(ctx context.Context) error {
+	conn, err := g.newConnection(ctx)
 	if err != nil {
-		g.log.Errorf("Invalid target AMS %q: %v", g.targetAMS, err)
+		g.log.Errorf("Failed to create connection: %v", err)
 		return err
 	}
 
-	// The local Address is always set so hostPort takes effect; NetID stays
-	// zero (go-ads then derives it from the outbound TCP source IP) unless
-	// hostAMS was explicitly configured.
-	local := ams.Address{Port: ams.Port(g.hostPort)}
-	if g.hostAMS != "" && g.hostAMS != "auto" {
-		local, err = ams.NewAddress(g.hostAMS, ams.Port(g.hostPort))
-		if err != nil {
-			g.log.Errorf("Invalid local AMS %q: %v", g.hostAMS, err)
-			return err
-		}
-	}
-	connOpts = append(connOpts, adsLib.WithLocalAddress(local))
-
-	if g.requestTimeout > 0 {
-		connOpts = append(connOpts, adsLib.WithRequestTimeout(g.requestTimeout))
-	}
-
-	// Use Background ctx for session lifetime — Bento passes a per-call ctx to Connect
-	// that would tear the session down as soon as Connect returns. Teardown is driven by Close().
-	sess, err := adsLib.NewSession(context.Background(), adsLib.Endpoint{
-		Host:   g.targetIP,
-		Port:   g.targetPort,
-		Target: target,
-	}, connOpts...)
+	// plc.Connect dials conn and owns it from here on (it closes it on failure).
+	// ctx bounds only the dial and the Runtime's setup; the Runtime outlives it,
+	// and Close ends it. It fails fast: a drop, a PLC restart or a download ends
+	// the Runtime (Done, Err), and ReadBatch then hands Bento ErrNotConnected.
+	g.log.Infof("Connecting to PLC")
+	svc := conn.System(g.targetNetID).Port(ams.Port(g.runtimePort))
+	sess, err := plc.Connect(ctx, svc,
+		plc.WithLogger(g.adsLogger),
+		plc.WithOnRuntimeStateChange(g.onADSRuntimeStateChange),
+	)
 	if err != nil {
-		g.log.Errorf("Failed to create session: %v", err)
+		g.log.Errorf("Failed to connect to PLC %s:%d: %v", g.targetAMS, g.runtimePort, err)
 		return err
 	}
 
@@ -651,12 +677,6 @@ func (g *adsCommInput) Connect(ctx context.Context) error {
 		}
 	}()
 
-	g.log.Infof("Connecting to PLC")
-	if err = sess.Connect(ctx); err != nil {
-		g.log.Errorf("Failed to connect to PLC at %s: %v", g.targetIP, err)
-		return err
-	}
-	g.adsConnected.Set(1)
 	if info := sess.Info(); info.RuntimeKnown {
 		g.setPLCState(info.Runtime)
 	}
@@ -672,10 +692,11 @@ func (g *adsCommInput) Connect(ctx context.Context) error {
 		g.log.Infof("Symbol table loaded")
 	}
 
+	var subs []*plc.Subscription
 	if g.readType == "notification" {
-		configs := make([]adsLib.NotificationConfig, len(g.symbols))
+		configs := make([]plc.NotificationConfig, len(g.symbols))
 		for i, symbol := range g.symbols {
-			configs[i] = adsLib.NotificationConfig{
+			configs[i] = plc.NotificationConfig{
 				Symbol:    symbol.name,
 				MaxDelay:  symbol.maxDelay,
 				CycleTime: symbol.cycleTime,
@@ -683,31 +704,36 @@ func (g *adsCommInput) Connect(ctx context.Context) error {
 			}
 		}
 
-		results, err := sess.SubscribeAll(ctx, configs, g.notificationChan)
-		if err != nil {
+		// Registration is per item: a nil entry is a symbol that failed, with its
+		// reason in the *adsclient.SubscribeAllError. A nil slice means nothing
+		// could be attempted. Subscriptions end with the Runtime, so closing
+		// sess (on failure below, or in dropSession/Close) closes them too.
+		all, err := sess.SubscribeAll(ctx, configs)
+		if all == nil && err != nil {
 			g.log.Errorf("Batch subscribe failed: %v", err)
 			return err
 		}
-
-		// The result carries each symbol's metadata alongside the outcome, so
-		// no follow-up Symbol() round-trip is needed to label its messages.
-		registered := 0
-		for i, r := range results {
-			if r.Err != nil {
-				g.log.Errorf("Notification symbol %q failed: %v", configs[i].Symbol, r.Err)
+		var subErr *adsclient.SubscribeAllError
+		errors.As(err, &subErr)
+		for i, sub := range all {
+			if sub == nil {
+				reason := err
+				if subErr != nil && i < len(subErr.Errs) {
+					reason = subErr.Errs[i]
+				}
+				g.log.Errorf("Notification symbol %q failed: %v", configs[i].Symbol, reason)
 				continue
 			}
-			registered++
-			g.meta[configs[i].Symbol] = symbolMetaFrom(r.Symbol)
+			subs = append(subs, sub)
+			g.meta[configs[i].Symbol] = symbolMetaFrom(sub.Symbol())
 		}
-		if registered == 0 && len(configs) > 0 {
+		if len(subs) == 0 && len(configs) > 0 {
 			return fmt.Errorf("no symbols registered for notifications (%d symbols all failed to resolve)", len(configs))
 		}
-		g.log.Infof("Registered %d/%d notification symbols", registered, len(configs))
+		g.log.Infof("Registered %d/%d notification symbols", len(subs), len(configs))
 
-		// TwinCAT sends each symbol's current value on subscribe; it stays in the
-		// channel and becomes the first ReadBatch, so the pipeline starts from the
-		// PLC's actual state.
+		// TwinCAT sends each symbol's current value on subscribe; it becomes the
+		// first ReadBatch, so the pipeline starts from the PLC's actual state.
 	}
 
 	// Publish under the lock, re-checking done so a Close that ran while we were
@@ -719,7 +745,26 @@ func (g *adsCommInput) Connect(ctx context.Context) error {
 	}
 	g.handler = sess
 	success = true
+	for _, sub := range subs {
+		go g.forward(sub)
+	}
 	return nil
+}
+
+// forward moves one Subscription's updates into notificationChan, which every
+// Subscription shares, until the Subscription ends (with its Runtime) or the
+// input closes.
+func (g *adsCommInput) forward(sub *plc.Subscription) {
+	for u := range sub.C() {
+		if u.Dropped > 0 {
+			g.notificationsDropped.Incr(int64(u.Dropped))
+		}
+		select {
+		case g.notificationChan <- u:
+		case <-g.done:
+			return
+		}
+	}
 }
 
 // makeMessage builds the message for one symbol's value: the value converted to
@@ -759,7 +804,7 @@ func startADSReadSpan(ctx context.Context, tracer trace.Tracer, targetAMS, targe
 }
 
 // finishADSReadSpan records a read's outcome and ends the span. err is nil on
-// full success or a *adsLib.BatchError on a partial batch (see ReadValues);
+// full success or a *plc.BatchError on a partial batch (see ReadValues);
 // any other error means the read as a whole failed. A partial batch is
 // recorded as an error on the span but only fails its status when nothing
 // came back at all -- some data beats none.
@@ -770,7 +815,7 @@ func finishADSReadSpan(span trace.Span, returned int, err error) {
 		return
 	}
 	span.RecordError(err)
-	var batchErr *adsLib.BatchError
+	var batchErr *plc.BatchError
 	if errors.As(err, &batchErr) {
 		span.SetAttributes(attribute.Int("ads.symbols.failed", len(batchErr.Items)))
 		if returned > 0 {
@@ -807,7 +852,7 @@ func (g *adsCommInput) ReadBatchPull(ctx context.Context) (service.MessageBatch,
 
 	// A *BatchError names the symbols that failed and leaves the rest in values;
 	// any other error means the read as a whole failed.
-	var batchErr *adsLib.BatchError
+	var batchErr *plc.BatchError
 	switch {
 	case err == nil:
 		g.reads.Incr(1, readResultOK)
@@ -825,8 +870,7 @@ func (g *adsCommInput) ReadBatchPull(ctx context.Context) (service.MessageBatch,
 		}
 		select {
 		case <-sess.Done():
-			g.log.Warnf("Session ended: %v", sess.Err())
-			g.dropSession(sess)
+			g.onRuntimeEnded(sess)
 			return nil, nil, service.ErrNotConnected
 		default:
 		}
@@ -890,18 +934,13 @@ func (g *adsCommInput) ReadBatchNotification(ctx context.Context) (service.Messa
 		sessDone = sess.Done()
 	}
 
-	var first *adsLib.Update
+	var first plc.Update
 	select {
 	case first = <-g.notificationChan:
-		if first == nil {
-			g.log.Warnf("Received nil update from ADS library, skipping")
-			return nil, func(_ context.Context, _ error) error { return nil }, nil
-		}
 	case <-g.done:
 		return nil, nil, service.ErrEndOfInput
 	case <-sessDone:
-		g.log.Warnf("Session ended: %v", sess.Err())
-		g.dropSession(sess)
+		g.onRuntimeEnded(sess)
 		return nil, nil, service.ErrNotConnected
 	case <-waitCtx.Done():
 		return nil, func(_ context.Context, _ error) error { return nil }, nil
@@ -917,9 +956,7 @@ func (g *adsCommInput) ReadBatchNotification(ctx context.Context) (service.Messa
 	for {
 		select {
 		case update := <-g.notificationChan:
-			if update != nil {
-				msgs = append(msgs, g.makeMessage(update.Symbol, update.Value, update.Time))
-			}
+			msgs = append(msgs, g.makeMessage(update.Symbol, update.Value, update.Time))
 		default:
 			return msgs, func(_ context.Context, _ error) error { return nil }, nil
 		}
@@ -945,13 +982,19 @@ func (g *adsCommInput) Close(ctx context.Context) error {
 	g.mu.Lock()
 	sess := g.handler
 	g.handler = nil
+	release := g.releasePeer
+	g.peer, g.releasePeer = nil, nil
 	g.mu.Unlock()
 
 	if sess != nil {
 		g.log.Infof("Closing down, cleaning up PLC handles")
-		if cerr := sess.Close(); cerr != nil {
+		if cerr := sess.Close(); cerr != nil && !errors.Is(cerr, plc.ErrClosed) {
 			g.log.Warnf("Handler close error: %v", cerr)
 		}
+	}
+	// After the Runtime, whose Connection is a client of the shared router.
+	if release != nil {
+		release()
 	}
 	return nil
 }

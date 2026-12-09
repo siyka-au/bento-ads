@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 
+	"github.com/nepionic/go-ads/v3/adsclient"
 	"github.com/nepionic/go-ads/v3/ams"
+	"github.com/nepionic/go-ads/v3/plc"
 )
 
 // Read result labels for the ads_reads counter.
@@ -82,4 +84,48 @@ func plcRunningValue(state ams.State) int64 {
 		return 1
 	}
 	return 0
+}
+
+// Bounded causes for the ads_runtime_ends counter: why a PLC Runtime ended
+// (go-ads is fail-fast, so every loss ends the Runtime and Bento reconnects).
+const (
+	runtimeEndDisconnected   = "disconnected"
+	runtimeEndLinkSilent     = "link_silent"
+	runtimeEndPLCRestarted   = "plc_restarted"
+	runtimeEndSymbolsChanged = "symbols_changed"
+	runtimeEndNoRoute        = "no_route"
+	runtimeEndClosed         = "closed"
+	runtimeEndOther          = "other"
+)
+
+// allRuntimeEndCauses lists every value classifyRuntimeEnd can return, for
+// initialising the counter's label series at zero.
+var allRuntimeEndCauses = []string{
+	runtimeEndDisconnected, runtimeEndLinkSilent, runtimeEndPLCRestarted,
+	runtimeEndSymbolsChanged, runtimeEndNoRoute, runtimeEndClosed, runtimeEndOther,
+}
+
+// classifyRuntimeEnd maps a Runtime's Err to one of the causes above.
+//
+// Order matters: the specific verdicts are checked before ErrDisconnected,
+// which a silent link (and other transport losses) also wrap. no_route is the
+// in-process AMS router answering 0x7 because its link to the PLC dropped.
+func classifyRuntimeEnd(err error) string {
+	switch {
+	case err == nil:
+		return runtimeEndOther
+	case errors.Is(err, plc.ErrClosed), errors.Is(err, adsclient.ErrClosed):
+		return runtimeEndClosed
+	case errors.Is(err, plc.ErrSymbolsChanged):
+		return runtimeEndSymbolsChanged
+	case errors.Is(err, plc.ErrPLCRestarted):
+		return runtimeEndPLCRestarted
+	case errors.Is(err, adsclient.ErrLinkSilent):
+		return runtimeEndLinkSilent
+	case errors.Is(err, ams.ErrNoRoute):
+		return runtimeEndNoRoute
+	case errors.Is(err, adsclient.ErrDisconnected), errors.Is(err, adsclient.ErrTransportClosed):
+		return runtimeEndDisconnected
+	}
+	return runtimeEndOther
 }
