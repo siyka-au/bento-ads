@@ -108,7 +108,7 @@ function Get-DeployTarget {
 # property access with "." works on both) and returns one PSCustomObject.
 #
 # These run on Windows PowerShell 5.1 on the target (Invoke-RemoteBlock
-# ships them there via -EncodedCommand), so: no ternaries, no ??, no
+# ships them there over ssh stdin), so: no ternaries, no ??, no
 # -Parallel, no classes -- only syntax 5.1 understands. They also can't
 # call any function defined elsewhere in this file, since only the block's
 # own text is shipped; anything a block needs is written out inline.
@@ -655,6 +655,17 @@ function ConvertFrom-RemoteBlockOutput {
     return $jsonLine | ConvertFrom-Json
 }
 
+function Get-RemoteBootstrapEncoded {
+    <#
+    The -EncodedCommand that runs a block's script sent on stdin, base64 of
+    UTF-16 like -EncodedCommand's own: it reads stdin to the end, decodes it
+    and runs it. See Invoke-RemoteBlock for why the script isn't on the
+    command line.
+    #>
+    $bootstrap = 'Invoke-Expression ([Text.Encoding]::Unicode.GetString([Convert]::FromBase64String([Console]::In.ReadToEnd().Trim())))'
+    return [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($bootstrap))
+}
+
 function Invoke-RemoteBlock {
     <#
     Runs a scriptblock on $TargetCfg over ssh (New-RemoteBlockScript builds
@@ -674,16 +685,25 @@ function Invoke-RemoteBlock {
     $sentinel = '___DEPLOY_RESULT___'
     $remoteScript = New-RemoteBlockScript -Block $Block -BlockParams $BlockParams -Sentinel $sentinel
 
+    # The script goes over ssh's stdin, base64 encoded, not on the command
+    # line: Windows' sshd cuts a remote command line off at about 8191
+    # characters (whatever the default shell), and most blocks encode to more
+    # than that. The command line carries only a short bootstrap, itself
+    # encoded so no shell on the way mangles its quotes and $, that reads
+    # stdin, decodes it and runs it. Invoke-Expression parses the whole script
+    # before running any of it, so a script cut short fails to parse and does
+    # nothing, as with -EncodedCommand.
     $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($remoteScript))
+    $bootstrapEncoded = Get-RemoteBootstrapEncoded
     $keyFile = $TargetCfg.KeyFile
     $dest = "$($TargetCfg.User)@$($TargetCfg.Host)"
-    $remoteCmd = "powershell -NoProfile -NonInteractive -EncodedCommand $encoded"
+    $remoteCmd = "powershell -NoProfile -NonInteractive -EncodedCommand $bootstrapEncoded"
     $sshArgs = @('-i', $keyFile, '-o', 'IdentitiesOnly=yes', $dest, $remoteCmd)
-    Write-Verbose "ssh -i $keyFile -o IdentitiesOnly=yes $dest `"powershell -NoProfile -NonInteractive -EncodedCommand <$($encoded.Length) bytes>`""
+    Write-Verbose "ssh -i $keyFile -o IdentitiesOnly=yes $dest `"powershell -NoProfile -NonInteractive -EncodedCommand <bootstrap>`" < <script, $($encoded.Length) bytes encoded>"
 
     $stderrFile = Join-Path ([System.IO.Path]::GetTempPath()) ("deploy-stderr-" + [guid]::NewGuid() + '.txt')
     try {
-        $stdout = @(& ssh @sshArgs 2>$stderrFile)
+        $stdout = @($encoded | & ssh @sshArgs 2>$stderrFile)
         $exitCode = $LASTEXITCODE
         $stderrRaw = if (Test-Path $stderrFile) { Get-Content -Path $stderrFile -Raw } else { '' }
     } finally {
