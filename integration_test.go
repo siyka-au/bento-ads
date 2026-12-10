@@ -16,7 +16,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"net"
+	"log/slog"
 	"os"
 	"reflect"
 	"strconv"
@@ -29,6 +29,8 @@ import (
 	"github.com/nepionic/go-ads/v3/ams"
 	"github.com/nepionic/go-ads/v3/amsrouter"
 	"github.com/nepionic/go-ads/v3/plc"
+
+	"github.com/warpstreamlabs/bento/public/service"
 )
 
 const fb = "Main.fbTypeTest."
@@ -38,14 +40,16 @@ const fb = "Main.fbTypeTest."
 // the PLC increment nSeed by itself.
 const ctl = "Main."
 
+// plcEnv is where the tests find the PLC.
 type plcEnv struct {
-	ip, netID string
-	port      int
-	local     bool
-	// hostAMS is the in-process router's Net ID in peer mode (ADS_HOST_AMS);
-	// empty derives it from the local address. Set it when the far router has
-	// a route for another Net ID, or one for this host's own TwinCAT.
-	hostAMS string
+	target ams.Address
+	// router is the input's router field: a local router URL, or "" for the
+	// router on this machine. Unused when peer is set.
+	router string
+	// peer, when set, makes the tests reach the PLC through an ads_router with
+	// this remote AMS router as its peer, and routerNetID is that router's Net
+	// ID (empty is auto).
+	peer, routerNetID string
 }
 
 // loadDotEnv sets KEY=VALUE pairs from path that are not already in the
@@ -79,60 +83,82 @@ func integrationEnv(t *testing.T) plcEnv {
 	if netID == "" {
 		t.Skip("ADS_TARGET_NET_ID not set (environment or .env)")
 	}
-	e := plcEnv{ip: "127.0.0.1", netID: netID, port: 851}
-	if v := os.Getenv("ADS_TARGET_IP"); v != "" {
-		e.ip = v
-	}
+	port := "851"
 	if v := os.Getenv("ADS_TARGET_PORT"); v != "" {
-		p, err := strconv.Atoi(v)
-		if err != nil {
-			t.Fatalf("ADS_TARGET_PORT: %v", err)
-		}
-		e.port = p
+		port = v
 	}
-	e.local, _ = strconv.ParseBool(os.Getenv("ADS_LOCAL_MODE"))
-	e.hostAMS = os.Getenv("ADS_HOST_AMS")
+	var e plcEnv
+	var err error
+	if e.target, err = ams.ParseAddress(netID + ":" + port); err != nil {
+		t.Fatalf("ADS_TARGET_NET_ID/ADS_TARGET_PORT: %v", err)
+	}
+	e.router = os.Getenv("ADS_ROUTER")
+	e.peer = os.Getenv("ADS_PEER")
+	e.routerNetID = os.Getenv("ADS_ROUTER_NET_ID")
 	return e
 }
 
-// controlSession opens a plain go-ads Runtime used to drive the PLC, and
-// restores nSeed and bAutoMode when the test ends. In peer mode it joins the
-// same shared in-process AMS router the input under test uses: a second router
-// to the PLC would take over the first one's link.
-func controlSession(t *testing.T, e plcEnv) *plc.RuntimeService {
+// testRouterLabel is the label of the ads_router the peer-mode tests use.
+const testRouterLabel = "plc_router"
+
+// integrationResources are the resources the input under test and the control
+// session share: in peer mode, one ads_router to the PLC (a second router to
+// the same PLC would take over the first one's link).
+func integrationResources(t *testing.T, e plcEnv) (*service.Resources, *adsRouter) {
 	t.Helper()
-	netID, err := ams.ParseNetID(e.netID)
-	if err != nil {
-		t.Fatal(err)
+	if e.peer == "" {
+		return testResources(), nil
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	var conn *adsclient.Connection
-	if e.local {
-		conn, err = adsclient.New()
-	} else {
-		var r peerRouter
-		var release func()
-		cfg := peerCfg{url: "ams://" + net.JoinHostPort(e.ip, "48898"), host: e.ip, targetNetID: netID}
-		if e.hostAMS != "" {
-			if cfg.hostNetID, err = ams.ParseNetID(e.hostAMS); err != nil {
-				t.Fatalf("ADS_HOST_AMS: %v", err)
-			}
+	yaml := fmt.Sprintf("peers:\n  - url: %s\n    net_ids: [ %s ]\n", e.peer, e.target.NetID)
+	if e.routerNetID != "" {
+		yaml += "net_id: " + e.routerNetID + "\n"
+	}
+	rc, err := parseRouterYAML(t, yaml)
+	if err != nil {
+		t.Fatalf("ads_router config: %v", err)
+	}
+	r, err := startADSRouter(rc, testResources().Logger(), slog.New(slog.DiscardHandler))
+	if err != nil {
+		t.Fatalf("ads_router: %v", err)
+	}
+	t.Cleanup(func() { _ = r.Close(context.Background()) })
+	deadline := time.Now().Add(15 * time.Second)
+	for {
+		err := r.peerStatus(e.peer)
+		if err == nil {
+			break
 		}
-		r, release, err = peers.acquire(ctx, cfg, nil)
 		if errors.Is(err, amsrouter.ErrTakeover) {
 			t.Skipf("peer mode needs a host without a TwinCAT router: %v", err)
 		}
-		if err != nil {
-			t.Fatalf("control router: %v", err)
+		if time.Now().After(deadline) {
+			t.Fatalf("peer %s not added: %v", e.peer, err)
 		}
-		t.Cleanup(release)
-		conn, err = r.NewClient()
+		time.Sleep(50 * time.Millisecond)
+	}
+	return testResources(service.MockResourcesOptAddResource(testRouterLabel, r)), r
+}
+
+// controlSession opens a plain go-ads Runtime used to drive the PLC, and
+// restores nSeed and bAutoMode when the test ends.
+func controlSession(t *testing.T, e plcEnv, r *adsRouter) *plc.RuntimeService {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	var conn *adsclient.Connection
+	var err error
+	if r != nil {
+		conn, err = r.newConnection()
+	} else {
+		var c connector
+		if c, err = localRouterConnector(e.router); err == nil {
+			conn, err = c()
+		}
 	}
 	if err != nil {
 		t.Fatalf("control connection: %v", err)
 	}
-	sess, err := plc.Connect(ctx, conn.System(netID).Port(ams.Port(e.port)))
+	sess, err := plc.Connect(ctx, conn.System(e.target.NetID).Port(e.target.Port))
 	if err != nil {
 		t.Fatalf("control connect: %v", err)
 	}
@@ -147,6 +173,14 @@ func controlSession(t *testing.T, e plcEnv) *plc.RuntimeService {
 		}
 	})
 	return sess
+}
+
+// setup is the PLC environment, the shared resources and a control session.
+func setup(t *testing.T) (plcEnv, *service.Resources, *plc.RuntimeService) {
+	t.Helper()
+	e := integrationEnv(t)
+	res, r := integrationResources(t, e)
+	return e, res, controlSession(t, e, r)
 }
 
 // setSeed stops auto-increment, writes nSeed, and waits until both the write
@@ -175,24 +209,32 @@ func setSeed(t *testing.T, sess *plc.RuntimeService, seed uint32) {
 	t.Fatalf("PLC did not apply seed %d", seed)
 }
 
-func newIntegrationInput(t *testing.T, e plcEnv, readType string, extra string, symbols []string) *adsCommInput {
+// newIntegrationInput starts an ads input reading symbols from the test PLC in
+// mode, with extra target fields.
+func newIntegrationInput(t *testing.T, e plcEnv, res *service.Resources, mode string, extra string, symbols []string) *adsInput {
 	t.Helper()
 	var b strings.Builder
-	fmt.Fprintf(&b, "targetIP: %s\ntargetAMS: %s\nruntimePort: %d\nlocalMode: %t\n", e.ip, e.netID, e.port, e.local)
+	router := e.router
+	if e.peer != "" {
+		router = testRouterLabel
+	}
+	fmt.Fprintf(&b, "router: %q\n", router)
 	if os.Getenv("ADS_TEST_TRACE") != "" {
-		extra += "\nlogLevel: debug"
+		b.WriteString("log_level: debug\n")
 	}
-	fmt.Fprintf(&b, "readType: %s\nintervalTime: 100\ncycleTime: 10\nmaxDelay: 0\n%s\nsymbols:\n", readType, extra)
+	fmt.Fprintf(&b, "targets:\n  - address: %s\n    mode: %s\n    interval: 100ms\n", e.target, mode)
+	b.WriteString("    defaults: { cycle_time: 10ms, max_delay: 0s }\n")
+	if extra != "" {
+		fmt.Fprintf(&b, "    %s\n", extra)
+	}
+	b.WriteString("    symbols:\n")
 	for _, s := range symbols {
-		fmt.Fprintf(&b, "  - %q\n", s)
+		fmt.Fprintf(&b, "      - name: %q\n", s)
 	}
-	in := parseTestInput(t, b.String())
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-	defer cancel()
-	if err := in.Connect(ctx); err != nil {
+	in := parseTestInputWith(t, b.String(), res)
+	if err := in.Connect(context.Background()); err != nil {
 		t.Fatalf("input Connect: %v", err)
 	}
-	t.Cleanup(func() { _ = in.Close(context.Background()) })
 	return in
 }
 
@@ -205,10 +247,10 @@ type sample struct {
 
 // collect reads batches until every symbol has been seen with accept()
 // returning true, or the timeout passes. Keyed by symbol_name metadata.
-func collect(t *testing.T, in *adsCommInput, symbols []string, accept func(name string, value any) bool) map[string]sample {
+func collect(t *testing.T, in *adsInput, symbols []string, accept func(name string, value any) bool) map[string]sample {
 	t.Helper()
 	got := map[string]sample{}
-	deadline := time.Now().Add(10 * time.Second)
+	deadline := time.Now().Add(20 * time.Second) // includes the first connect
 	for time.Now().Before(deadline) && len(got) < len(symbols) {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		batch, ack, err := in.ReadBatch(ctx)
@@ -358,10 +400,9 @@ func checkScalars(t *testing.T, seed uint32, got map[string]sample) {
 }
 
 func TestIntegrationScalarsInterval(t *testing.T) {
-	e := integrationEnv(t)
-	ctl := controlSession(t, e)
+	e, res, ctl := setup(t)
 	symbols := scalarSymbols()
-	in := newIntegrationInput(t, e, "interval", "", symbols)
+	in := newIntegrationInput(t, e, res, "interval", "", symbols)
 
 	for _, seed := range seeds {
 		t.Run(fmt.Sprintf("seed=%d", seed), func(t *testing.T) {
@@ -376,11 +417,10 @@ func TestIntegrationScalarsInterval(t *testing.T) {
 }
 
 func TestIntegrationScalarsNotification(t *testing.T) {
-	e := integrationEnv(t)
-	ctl := controlSession(t, e)
+	e, res, ctl := setup(t)
 	setSeed(t, ctl, 1)
 	symbols := scalarSymbols()
-	in := newIntegrationInput(t, e, "notification", "", symbols)
+	in := newIntegrationInput(t, e, res, "notification", "", symbols)
 
 	// Every symbol changes between these two seeds, so on-change notifications
 	// must deliver all of them; accept only the new values.
@@ -400,12 +440,11 @@ func TestIntegrationScalarsNotification(t *testing.T) {
 // The first value of each symbol is the PLC's sample on subscribe. It must
 // reach the pipeline even if nothing changes afterwards.
 func TestIntegrationNotificationInitialSample(t *testing.T) {
-	e := integrationEnv(t)
-	ctl := controlSession(t, e)
+	e, res, ctl := setup(t)
 	setSeed(t, ctl, 7)
 
 	symbols := []string{fb + "nUdintVar", fb + "tTimeVar"}
-	in := newIntegrationInput(t, e, "notification", "", symbols)
+	in := newIntegrationInput(t, e, res, "notification", "", symbols)
 	got := collect(t, in, symbols, nil)
 	want := map[string]any{
 		sanitize(fb + "nUdintVar"): uint32(7),
@@ -422,12 +461,11 @@ func TestIntegrationNotificationInitialSample(t *testing.T) {
 
 // One misspelt symbol must not cost the whole poll.
 func TestIntegrationIntervalPartialFailure(t *testing.T) {
-	e := integrationEnv(t)
-	ctl := controlSession(t, e)
+	e, res, ctl := setup(t)
 	setSeed(t, ctl, 5)
 
 	good := fb + "nUdintVar"
-	in := newIntegrationInput(t, e, "interval", "", []string{good, fb + "doesNotExist"})
+	in := newIntegrationInput(t, e, res, "interval", "", []string{good, fb + "doesNotExist"})
 	got := collect(t, in, []string{good}, nil)
 	if v := got[sanitize(good)].value; v != uint32(5) {
 		t.Errorf("%s = %#v alongside a bad symbol, want uint32(5)", good, v)
@@ -435,13 +473,12 @@ func TestIntegrationIntervalPartialFailure(t *testing.T) {
 }
 
 func TestIntegrationStruct(t *testing.T) {
-	e := integrationEnv(t)
-	ctl := controlSession(t, e)
+	e, res, ctl := setup(t)
 	const seed = 100_001
 	setSeed(t, ctl, seed)
 
 	sym := fb + "stStructVar"
-	in := newIntegrationInput(t, e, "interval", "loadSymbols: true", []string{sym})
+	in := newIntegrationInput(t, e, res, "interval", "load_symbols: true", []string{sym})
 	got := collect(t, in, []string{sym}, nil)
 	s, ok := got[sanitize(sym)]
 	if !ok {
@@ -465,13 +502,12 @@ func TestIntegrationStruct(t *testing.T) {
 }
 
 func TestIntegrationArrays(t *testing.T) {
-	e := integrationEnv(t)
-	ctl := controlSession(t, e)
+	e, res, ctl := setup(t)
 	const seed = 32_760 // INT elements cross 32767 → -32768
 	setSeed(t, ctl, seed)
 
 	arr1, arr2d := fb+"aIntArray", fb+"aIntArray2d"
-	in := newIntegrationInput(t, e, "interval", "loadSymbols: true", []string{arr1, arr2d})
+	in := newIntegrationInput(t, e, res, "interval", "load_symbols: true", []string{arr1, arr2d})
 	got := collect(t, in, []string{arr1, arr2d}, nil)
 
 	want1 := make([]any, 10)

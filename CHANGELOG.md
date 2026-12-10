@@ -2,6 +2,54 @@
 
 Notable changes to bento-ads, grouped by topic.
 
+## Routers, targets and the ads_router resource
+
+The input now connects to a local AMS router and reads any number of PLC
+runtimes through it. The in-process router became a resource of its own.
+Needs the bento fork's plugin resources (`siyka/plugin-resources`).
+
+### Breaking
+
+- The `ads` config is replaced. `targetIP`, `targetAMS`, `targetPort`,
+  `runtimePort`, `hostAMS`, `localMode`, `readType`, `maxDelay`, `cycleTime`,
+  `intervalTime`, `transmissionMode`, `loadSymbols` and the `symbols` string list
+  are gone. In their place:
+  - `router` picks the local router: empty or `ams://` is TwinCAT's router on
+    this machine (what `localMode: true` was), `ams+device:TcRouter` its kernel
+    endpoint, `ams+unix:///path` a unix socket, and a label an `ads_router`.
+  - `targets` lists the PLC runtimes. Each has an `address` (`NetID:port`), a
+    `mode` (`notification` or `interval`), an `interval`, notification
+    `defaults`, `load_symbols`, `enums`, and `symbols` as objects with a `name`
+    and optional `cycle_time`, `max_delay` and `trans_mode`.
+  - Fields are snake_case, and times are durations (`100ms`, `1s`), not
+    millisecond integers. `logLevel` and `requestTimeout` are `log_level` and
+    `request_timeout`.
+- Peer mode (`localMode: false`) is now the `ads_router` resource: `net_id`,
+  and `peers` with a `url` and the `net_ids` behind it. Several inputs name one
+  router by label.
+- Route registration is removed (`routeUsername`, `routePassword`,
+  `routeHostAddress`). Beckhoff's route registration sends credentials in
+  cleartext; make the route with the far router's own tools.
+- Every metric has a `target` label, the target's AMS address.
+- The `ads.read` span's `ads.target.ams_net_id`, `ads.target.ip` and
+  `ads.target.port` attributes are replaced by `ads.router` and `ads.target`.
+- Integration tests: `ADS_TARGET_IP`, `ADS_LOCAL_MODE` and `ADS_HOST_AMS` are
+  replaced by `ADS_ROUTER`, `ADS_PEER` and `ADS_ROUTER_NET_ID`.
+
+### Changed
+
+- Targets connect and reconnect on their own, with backoff from 1 s to 30 s. A
+  target that is down, restarting or being downloaded no longer holds up the
+  rest; `Connect` returns at once.
+- An `ads_router` peer that cannot be reached at startup no longer stops Bento:
+  it is retried in the background, and its targets reconnect until it is up.
+- A target whose Net ID no peer of its `ads_router` serves fails the config.
+
+### Added
+
+- `ads_target` metadata on every message.
+- The router device: `router: ams+device:TcRouter`.
+
 ## Port to the go-ads v3 local-only, fail-fast API
 
 ### Breaking

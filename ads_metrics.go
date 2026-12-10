@@ -7,6 +7,8 @@ import (
 	"github.com/nepionic/go-ads/v3/adsclient"
 	"github.com/nepionic/go-ads/v3/ams"
 	"github.com/nepionic/go-ads/v3/plc"
+
+	"github.com/warpstreamlabs/bento/public/service"
 )
 
 // Read result labels for the ads_reads counter.
@@ -128,4 +130,80 @@ func classifyRuntimeEnd(err error) string {
 		return runtimeEndDisconnected
 	}
 	return runtimeEndOther
+}
+
+// inputMetrics are the ads input's metrics. Each has a "target" label, the
+// target's AMS address, first; the series of a target start at zero
+// (initTarget) so increase() sees the first real increment.
+type inputMetrics struct {
+	// go-ads is fail-fast: a lost connection, a PLC restart or a program download
+	// ends the Runtime, and the target connects again. disconnects counts the
+	// Runtime ends, reconnects the connects that succeed after one,
+	// reconnectFailures those that fail after one, and runtimeEnds labels each end
+	// with its cause (classifyRuntimeEnd).
+	disconnects       *service.MetricCounter
+	reconnects        *service.MetricCounter
+	reconnectFailures *service.MetricCounter
+	runtimeEnds       *service.MetricCounter
+
+	// adsConnected is the current state (1 connected, 0 not): "ads_connected ==
+	// 0" is a direct alerting condition, which a counter cannot express.
+	adsConnected *service.MetricGauge
+
+	// reads, readErrors, symbolsFailed and readLatency instrument interval reads.
+	// lastReadSuccess is a data-liveness signal for both modes.
+	reads           *service.MetricCounter
+	readErrors      *service.MetricCounter
+	symbolsFailed   *service.MetricCounter
+	readLatency     *service.MetricTimer
+	lastReadSuccess *service.MetricGauge
+
+	// plcRunning and plcState track the PLC runtime state (ams.State).
+	plcRunning *service.MetricGauge
+	plcState   *service.MetricGauge
+
+	// symbolVersionChanges counts the Runtime ends caused by a program download;
+	// notificationsDropped adds up Update.Dropped, samples lost before an update
+	// reached the input.
+	symbolVersionChanges *service.MetricCounter
+	notificationsDropped *service.MetricCounter
+}
+
+func newInputMetrics(m *service.Metrics) *inputMetrics {
+	return &inputMetrics{
+		disconnects:          m.NewCounter("ads_disconnects", "target"),
+		reconnects:           m.NewCounter("ads_reconnects", "target"),
+		reconnectFailures:    m.NewCounter("ads_reconnect_failures", "target"),
+		runtimeEnds:          m.NewCounter("ads_runtime_ends", "target", "cause"),
+		adsConnected:         m.NewGauge("ads_connected", "target"),
+		reads:                m.NewCounter("ads_reads", "target", "result"),
+		readErrors:           m.NewCounter("ads_read_errors", "target", "reason"),
+		symbolsFailed:        m.NewCounter("ads_symbols_failed", "target"),
+		readLatency:          m.NewTimer("ads_read_latency_ns", "target"),
+		lastReadSuccess:      m.NewGauge("ads_last_read_success", "target"),
+		plcRunning:           m.NewGauge("ads_plc_running", "target"),
+		plcState:             m.NewGauge("ads_plc_state", "target"),
+		symbolVersionChanges: m.NewCounter("ads_symbol_version_changes", "target"),
+		notificationsDropped: m.NewCounter("ads_notifications_dropped", "target"),
+	}
+}
+
+// initTarget starts every counter series of a target at zero.
+func (m *inputMetrics) initTarget(target string) {
+	for _, result := range []string{readResultOK, readResultPartial, readResultError} {
+		m.reads.Incr(0, target, result)
+	}
+	for _, reason := range allReadErrorReasons {
+		m.readErrors.Incr(0, target, reason)
+	}
+	for _, cause := range allRuntimeEndCauses {
+		m.runtimeEnds.Incr(0, target, cause)
+	}
+	for _, c := range []*service.MetricCounter{
+		m.disconnects, m.reconnects, m.reconnectFailures, m.symbolsFailed,
+		m.symbolVersionChanges, m.notificationsDropped,
+	} {
+		c.Incr(0, target)
+	}
+	m.adsConnected.Set(0, target)
 }
