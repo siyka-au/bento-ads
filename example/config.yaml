@@ -7,7 +7,6 @@ input:
     targets:
       - address: "${ADS_TARGET_NET_ID:192.168.1.100.1.1}:${ADS_TARGET_PORT:851}"  # Net ID:port; 851 for TwinCAT 3, 801 for TwinCAT 2
         mode: notification  # or interval
-        interval: 1s
         defaults: { cycle_time: 100ms, max_delay: 100ms }
         symbols:
           - name: 'MAIN.MYBOOL'
