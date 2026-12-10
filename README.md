@@ -16,8 +16,8 @@ cp .env.example .env   # then set your PLC's IP, NetID and port
 ./bento-ads -e .env -c example/config.yaml
 ```
 
-The example configs read the connection from `ADS_TARGET_IP`, `ADS_TARGET_NET_ID`,
-`ADS_TARGET_PORT` and `ADS_LOCAL_MODE`. `.env` is gitignored, so machine-specific
+The example configs read the connection from `ADS_TARGET_NET_ID`, `ADS_TARGET_PORT`
+and `ADS_ROUTER`. `.env` is gitignored, so machine-specific
 values stay out of the repo.
 
 ## Running as a service
@@ -96,9 +96,13 @@ go test -run Integration -v .      # against a PLC, using .env
 
 The integration tests expect the `AdsClient_DeterministicTester` PLC project,
 part of the [ads-client-tester](https://github.com/siyka-au/ads-client-tester)
-TwinCAT solution, and are skipped when `ADS_TARGET_NET_ID` is unset.
+TwinCAT solution, and are skipped when `ADS_TARGET_NET_ID` is unset. They reach it
+through the router `ADS_ROUTER` names (empty is the router on this machine), or,
+with `ADS_PEER` set (e.g. `ams://10.10.107.78`), through an `ads_router` with that
+peer and the Net ID `ADS_ROUTER_NET_ID` (empty is auto). See `.env.example`.
 
-`cmd/bento-ads` bundles every standard Bento component plus the `ads` input. To add
+`cmd/bento-ads` bundles every standard Bento component plus the `ads` input and the
+`ads_router` resource. To add
 the input to your own Bento build, blank-import the package:
 
 ```go
@@ -112,77 +116,132 @@ go-ads is taken from the local fork at `../../nepionic/go-ads` through a `replac
 
 See `example/config.yaml`.
 
-The input reaches the PLC in one of two ways:
+The `ads` input connects to a **local AMS router** and reads each target through
+it. The router is chosen by `router`:
 
-- **Local mode** (`localMode: true`): through the AMS router on this machine
-  (TwinCAT on Windows), which grants the input its AMS address. Use it for a
-  runtime on the same host, a remote PLC the local TwinCAT router already has a
-  route to, and on any host where TwinCAT's router runs.
-- **Peer mode** (`localMode: false`): through an AMS router inside the bento-ads
-  process (go-ads' `amsrouter`), which dials the PLC's AMS router at
-  `targetIP:targetPort`. The process runs **one** such router, shared by every
-  `ads` input, with one link per PLC: several inputs may read the same PLC, and
-  inputs may read several PLCs. The router answers as `hostAMS`, so every input
-  in peer mode must give the same `hostAMS` (or `auto`). A dropped link is
-  redialled by the router itself. Peer mode refuses to start on a host where
-  TwinCAT's router answers on `127.0.0.1:48898`, since the PLC keeps one link
-  per remote IP and the in-process router would take over TwinCAT's: use local
-  mode there.
+| `router` | The router |
+|---|---|
+| empty (default), `ams://` | TwinCAT's router on this machine: `127.0.0.1:48898` on Windows, the router's unix socket on Linux and TwinCAT/BSD |
+| `ams://127.0.0.1:port` | A router on another loopback port |
+| `ams+unix:///path` | A router on a unix socket |
+| `ams+device:TcRouter` | TwinCAT's kernel endpoint on Windows, the path Beckhoff's own tools use, with no TCP port |
+| a label, e.g. `plant` | An `ads_router` resource (below) |
 
-  On a host that has TwinCAT installed but stopped, `hostAMS: auto` usually
-  gives TwinCAT's own Net ID (the IP plus `.1.1`). The PLC may then hold a
-  route for that Net ID that makes it answer on a connection it opens back to
-  this host, which nothing accepts, so every request times out. Set `hostAMS`
-  to a Net ID the PLC has a plain route for, or register one with
-  `routeUsername`/`routePassword`.
+A remote router is never named here: TwinCAT's router reaches remote systems
+through its own routes, and an `ads_router` through its peers.
 
-The fields are:
+```yaml
+input:
+  ads:
+    router: ams+device:TcRouter
+    targets:
+      - address: 10.10.107.78.1.1:851
+        load_symbols: true
+        enums: name
+        defaults: { cycle_time: 100ms, max_delay: 0s, trans_mode: serverOnChange }
+        symbols:
+          - name: MAIN.a
+          - name: MAIN.b
+            cycle_time: 10ms
+            trans_mode: serverCycle
+      - address: 199.4.42.250.1.1:852
+        mode: interval
+        interval: 1s
+        symbols:
+          - name: MAIN.c
+```
+
+Each target is a PLC runtime, read on its own: it connects, and after a dropped
+link, a PLC restart or a program download reconnects, with backoff from 1 s to
+30 s, without holding up the other targets.
 
 | Field | Default | Description |
 |---|---|---|
-| `targetIP` | | IPv4 address of the PLC's AMS router (peer mode; not used in local mode) |
-| `targetAMS` | | AMS NetID of the PLC runtime's system |
-| `targetPort` | `48898` | TCP port of the PLC's AMS router (peer mode) |
-| `runtimePort` | `851` | ADS port of the runtime (851 = TwinCAT 3, 801 = TwinCAT 2) |
-| `hostAMS` | `auto` | AMS NetID of the in-process router (peer mode), the one the PLC's route names; `auto` is the local IPv4 address that reaches `targetIP`, plus `.1.1`. One per process |
-| `readType` | `notification` | `notification` or `interval` |
-| `maxDelay` | `100` | Notification max delay (ms) |
-| `cycleTime` | `1000` | Notification cycle time (ms) |
-| `intervalTime` | `1000` | Poll interval for `interval` mode (ms) |
-| `requestTimeout` | `5000` | Per-request timeout (ms) |
-| `transmissionMode` | `serverOnChange` | `serverOnChange`, `serverCycle`, `serverOnChange2`, `serverCycle2` |
-| `routeUsername` / `routePassword` | | Peer mode: if both are set, a route for `hostAMS` is registered on the PLC when it has none, on the first connect and on every redial. It is named after the address it points at |
-| `routeHostAddress` | | The address the PLC uses to reach this host (auto-detected if empty) |
-| `localMode` | `false` | Connect through the AMS router on this machine instead of the in-process router (see above) |
-| `loadSymbols` | `false` | Download the full symbol and datatype table on connect (needed for structs and arrays) |
-| `enums` | `number` | How an enum value renders in the message body: `number` (its declared integer value, unchanged from before go-ads decoded enums at all), `name` (its declared constant name, or the number for an undeclared value), or `both` (`{"name": ..., "value": ...}`, `name` omitted when unknown) |
-| `logLevel` | `warn` | go-ads log level: `trace`, `debug`, `info`, `warn`, `error`, `disabled`. `disabled` drops everything, including link loss, the PLC leaving RUN and restart detection; records are also subject to Bento's own `logger.level` |
-| `symbols` | | `MAIN.var` or `MAIN.var:maxDelayMs:cycleTimeMs` |
+| `router` | empty | The local AMS router, as above |
+| `targets[].address` | | AMS address of the PLC runtime, Net ID and port (851 = first TwinCAT 3 PLC, 801 = TwinCAT 2) |
+| `targets[].mode` | `notification` | `notification` (the PLC sends values) or `interval` (the input polls) |
+| `targets[].interval` | `1s` | Time between reads in `interval` mode |
+| `targets[].defaults.cycle_time` | `1s` | Notification cycle time for symbols that do not set their own |
+| `targets[].defaults.max_delay` | `100ms` | Notification max delay for symbols that do not set their own |
+| `targets[].defaults.trans_mode` | `serverOnChange` | `serverOnChange`, `serverCycle`, `serverOnChange2`, `serverCycle2` |
+| `targets[].symbols[].name` | | Symbol name, e.g. `MAIN.counter` or `.globalCounter` |
+| `targets[].symbols[].cycle_time`, `max_delay`, `trans_mode` | | Override the target's defaults for this symbol (notification mode) |
+| `targets[].load_symbols` | `false` | Download the full symbol and datatype table on connect (needed for structs and arrays) |
+| `targets[].enums` | `number` | How an enum value renders: `number` (its declared integer value), `name` (its declared constant name, or the number for an undeclared value), or `both` (`{"name": ..., "value": ...}`, `name` omitted when unknown) |
+| `request_timeout` | `5s` | Per-request timeout |
+| `log_level` | `warn` | go-ads log level: `trace`, `debug`, `info`, `warn`, `error`, `disabled`. `disabled` drops everything, including link loss, the PLC leaving RUN and restart detection; records are also subject to Bento's own `logger.level` |
+
+### The `ads_router` resource
+
+On a host without TwinCAT, an `ads_router` resource is the local router: an AMS
+router inside the bento-ads process (go-ads' `amsrouter`) with links, its
+**peers**, to remote AMS routers. Every input that names its label shares it.
+
+```yaml
+resources:
+  - label: plant
+    ads_router:
+      net_id: auto
+      peers:
+        - url: ams://10.10.107.78
+          net_ids: [ 10.10.107.78.1.1 ]
+
+input:
+  ads:
+    router: plant
+    targets:
+      - address: 10.10.107.78.1.1:851
+        symbols: [ { name: MAIN.a } ]
+```
+
+| Field | Default | Description |
+|---|---|---|
+| `net_id` | `auto` | The router's AMS Net ID, which the far routers' routes must name. `auto` is the local IPv4 address that reaches the first peer, plus `.1.1` |
+| `peers[].url` | | The remote AMS router, `ams://host` or `ams://host:port` (port 48898 by default) |
+| `peers[].net_ids` | the peer's IPv4 address plus `.1.1` | The Net IDs behind the peer: requests to them go over its link |
+| `log_level` | `warn` | go-ads log level for the router |
+
+- **Routes are not created.** Each far router must already have a route for the
+  router's Net ID and this host's IP address. Beckhoff's route registration
+  sends credentials in cleartext, so it is left to the far router's own tools.
+- A target whose Net ID no peer serves fails the config.
+- A peer that cannot be reached at startup does not stop Bento: it is retried in
+  the background (1 s to 30 s). A link that drops is redialled by the router.
+  Meanwhile requests to its Net IDs fail with 0x7 and the targets reconnect.
+- On a host where TwinCAT's router runs, a peer is refused: the far router keeps
+  one link per remote IP, so the peer would take over TwinCAT's link. Use
+  TwinCAT's router there (`router: ams://` or `ams+device:TcRouter`).
+- On a host with TwinCAT installed but stopped, `net_id: auto` usually gives
+  TwinCAT's own Net ID (the IP plus `.1.1`). The far router may then hold a route
+  for that Net ID that makes it answer on a connection it opens back to this
+  host, which nothing accepts, so every request times out. Set `net_id` to a Net
+  ID the far router has a plain route for.
 
 ## Metrics
 
 Alongside Bento's own component metrics (`input_ads`, `input_latency_ns`, ...),
-the `ads` input emits:
+the `ads` input emits the metrics below. Every one has a `target` label, the
+target's AMS address (e.g. `10.10.107.78.1.1:851`), before the labels listed.
 
 | Metric | Type | Labels | Meaning |
 |---|---|---|---|
-| `ads_disconnects` | counter | | Incremented each time the connection to the PLC runtime ends: go-ads fails fast, so a dropped link, a PLC restart or a program download ends it, and Bento reconnects |
+| `ads_disconnects` | counter | | Incremented each time the connection to the PLC runtime ends: go-ads fails fast, so a dropped link, a PLC restart or a program download ends it, and the target reconnects |
 | `ads_reconnects` | counter | | Incremented each time a connect succeeds after such an end |
-| `ads_runtime_ends` | counter | `cause` = `disconnected`\|`link_silent`\|`plc_restarted`\|`symbols_changed`\|`no_route`\|`closed`\|`other` | Why each connection counted by `ads_disconnects` ended. `no_route` is the in-process router answering 0x7 because its link to the PLC dropped (peer mode); `link_silent` is a link that stopped answering; `symbols_changed` is a program download |
+| `ads_runtime_ends` | counter | `cause` = `disconnected`\|`link_silent`\|`plc_restarted`\|`symbols_changed`\|`no_route`\|`closed`\|`other` | Why each connection counted by `ads_disconnects` ended. `no_route` is the router answering 0x7, e.g. an `ads_router` whose link to the PLC dropped; `link_silent` is a link that stopped answering; `symbols_changed` is a program download |
 | `ads_connected` | gauge | | `1` while connected to the PLC runtime (since the last successful connect), `0` after it ended or `Close`. A direct "is it down right now" signal, where the counters above only say how often it has changed |
-| `ads_reconnect_failures` | counter | | Incremented for each connect that fails after the connection ended (a failed first connect is not counted). Bento retries with its own backoff |
-| `ads_reads` | counter | `result` = `ok`\|`partial`\|`error` | One increment per interval read (`readType: interval`). `partial` is a `*plc.BatchError` (the PLC answered per-item and at least one item failed); `error` is everything else, including a transport failure such as a router rejection or a timed-out sum read |
+| `ads_reconnect_failures` | counter | | Incremented for each connect that fails after the connection ended (a failed first connect is not counted). The target retries with backoff from 1 s to 30 s |
+| `ads_reads` | counter | `result` = `ok`\|`partial`\|`error` | One increment per interval read (`mode: interval`). `partial` is a `*plc.BatchError` (the PLC answered per-item and at least one item failed); `error` is everything else, including a transport failure such as a router rejection or a timed-out sum read |
 | `ads_read_errors` | counter | `reason` = `timeout`\|`router`\|`device`\|`canceled`\|`other` | Only incremented alongside `ads_reads{result="error"}`; classifies *why*. See [Read error classification](#read-error-classification) below |
 | `ads_symbols_failed` | counter | | Number of symbols named in a partial batch's failed items (`ads_reads{result="partial"}`) |
 | `ads_last_read_success` | gauge | | Unix seconds of the last read (`interval` mode) or drained notification (`notification` mode) that produced at least one value. A staleness alert (see below) is the main reason this exists |
-| `ads_read_latency_ns` | timer | | The PLC round trip for one interval read (`readType: interval`), in nanoseconds -- just the read, unlike `input_latency_ns`'s read-to-acknowledge |
+| `ads_read_latency_ns` | timer | | The PLC round trip for one interval read (`mode: interval`), in nanoseconds -- just the read, unlike `input_latency_ns`'s read-to-acknowledge |
 | `ads_plc_running` | gauge | | `1` while the PLC runtime is known to be in RUN, `0` otherwise (including "not known yet") |
 | `ads_plc_state` | gauge | | The numeric `ams.State` last observed -- see [PLC runtime states](#plc-runtime-states) below for what each value means |
 | `ads_symbol_version_changes` | counter | | Incremented each time the connection ends because the PLC program was downloaded and its symbols changed (`ads_runtime_ends{cause="symbols_changed"}`) |
-| `ads_notifications_dropped` | counter | | Samples lost before they reached this input: go-ads' per-subscription queue overflowed because the consumer fell behind, or a sample was undecodable (`Update.Dropped`). No per-symbol label -- see the field's doc comment in `ads_input.go` |
+| `ads_notifications_dropped` | counter | | Samples lost before they reached this input: go-ads' per-subscription queue overflowed because the consumer fell behind, or a sample was undecodable (`Update.Dropped`). No per-symbol label: one series per symbol would grow with the symbol list |
 
 go-ads logs the link, runtime-state and detector events itself (subject to
-`logLevel`); the input logs one warning per connection end, with its cause.
+`log_level`); the input logs one warning per connection end, with its cause.
 
 With the fork's OTel metrics exporter, a counter named `ads_foo` above appears
 in Prometheus as `ads_foo_total`.
@@ -195,7 +254,7 @@ Example alert expressions:
 # interval even when reads are healthy: keep the threshold above it.
 time() - ads_last_read_success > 120
 
-# The transport is down right now.
+# A target is down right now.
 ads_connected == 0
 
 # Reads are failing at more than 0 per second, broken down by cause.
@@ -210,7 +269,7 @@ ads_plc_running == 0
 `ads_read_errors`'s `reason` label is deliberately a small, fixed set so the
 metric's cardinality never grows and a dashboard built against it never needs
 to change. `classifyReadError` (in `ads_metrics.go`) maps the error
-`ReadBatchPull` got from `ReadValues` using `errors.Is`/`errors.As` against
+an interval read got from `ReadValues` using `errors.Is`/`errors.As` against
 go-ads/`ams` error types, never by matching message text:
 
 | `reason` | Matches |
@@ -262,9 +321,8 @@ has no discrete request to time or trace, so it gets no `ads.read` span.
 
 | Attribute | Meaning |
 |---|---|
-| `ads.target.ams_net_id` | `targetAMS` |
-| `ads.target.ip` | `targetIP` |
-| `ads.target.port` | `runtimePort` |
+| `ads.router` | `router`, or "the local router" when empty |
+| `ads.target` | The target's AMS address |
 | `ads.symbols.requested` | Number of symbols asked for |
 | `ads.symbols.returned` | Number of symbols that came back with a value |
 | `ads.symbols.failed` | Only set on a partial batch error: number of symbols that failed |
@@ -277,11 +335,22 @@ leaves no symbols with a value at all.
 ## Messages
 
 Each message is one symbol's value as structured content, with metadata
-`symbol_name`, `data_type` (as TwinCAT reports it), `base_type`, `data_size` and
+`ads_target` (the target's AMS address), `symbol_name`, `data_type` (as TwinCAT reports it), `base_type`, `data_size` and
 `timestamp`. `timestamp` is when the value was sampled, as RFC 3339 with
 nanoseconds: the PLC's own time for notifications, and the start of the read for
 interval reads. It is metadata, so the body is unchanged. To put it in the
 payload, map it in the pipeline, e.g. `root.timestamp = meta("timestamp")`.
+
+`symbol_name` is the symbol's name as declared, dots included
+(`Main.mach.heater.status`). Where an output needs other characters, convert it
+in the pipeline, e.g. every character outside `[a-zA-Z0-9_-]` to `_`:
+
+```yaml
+pipeline:
+  processors:
+    - mapping: |
+        meta symbol_name = meta("symbol_name").re_replace_all("[^a-zA-Z0-9_-]", "_")
+```
 
 go-ads returns values as Go types; the input converts them to Bento's own types
 and does no further formatting:

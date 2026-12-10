@@ -4,22 +4,21 @@
 #   bento-ads -e .env -c example/testing-plc.yaml
 input:
   ads:
-    targetIP: ${ADS_TARGET_IP:127.0.0.1}
-    targetAMS: ${ADS_TARGET_NET_ID:127.0.0.1.1.1}
-    runtimePort: ${ADS_TARGET_PORT:851}
-    localMode: ${ADS_LOCAL_MODE:false}
-    readType: 'interval'
-    loadSymbols: true   # needed for arrays and structs
-    intervalTime: 1000
-    symbols:
-      - 'Main.fbTypeTest.nSeed'
-      - 'Main.fbTypeTest.bBoolVar'
-      - 'Main.fbTypeTest.nIntVar'
-      - 'Main.fbTypeTest.fLrealVar'
-      - 'Main.fbTypeTest.tTimeVar'
-      - 'Main.fbTypeTest.dtDateTimeVar'
-      - 'Main.fbTypeTest.aIntArray2d'
-      - 'Main.fbTypeTest.sStringVar'
+    router: "${ADS_ROUTER:}"  # empty: TwinCAT's router on this machine; or ams+device:TcRouter, or an ads_router label
+    targets:
+      - address: "${ADS_TARGET_NET_ID:127.0.0.1.1.1}:${ADS_TARGET_PORT:851}"  # Net ID:port; 851 for TwinCAT 3, 801 for TwinCAT 2
+        mode: interval  # or notification
+        interval: 1s
+        load_symbols: true # needed for arrays and structs
+        symbols:
+          - name: 'Main.fbTypeTest.nSeed'
+          - name: 'Main.fbTypeTest.bBoolVar'
+          - name: 'Main.fbTypeTest.nIntVar'
+          - name: 'Main.fbTypeTest.fLrealVar'
+          - name: 'Main.fbTypeTest.tTimeVar'
+          - name: 'Main.fbTypeTest.dtDateTimeVar'
+          - name: 'Main.fbTypeTest.aIntArray2d'
+          - name: 'Main.fbTypeTest.sStringVar'
 
 pipeline:
   processors:

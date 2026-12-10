@@ -2,20 +2,18 @@
 #   bento-ads -e .env -c example/config.yaml
 input:
   ads:
-    targetIP: ${ADS_TARGET_IP:192.168.1.100}
-    targetAMS: ${ADS_TARGET_NET_ID:192.168.1.100.1.1}
-    runtimePort: ${ADS_TARGET_PORT:851}  # 851 for TwinCAT 3, 801 for TwinCAT 2
-    localMode: ${ADS_LOCAL_MODE:false}
-    hostAMS: 'auto'
-    readType: 'notification'  # or 'interval'
-    maxDelay: 100
-    cycleTime: 100
-    intervalTime: 1000
-    logLevel: 'warn'          # trace, debug, info, warn, error, disabled
-    symbols:
-      - 'MAIN.MYBOOL'
-      - 'MAIN.MYTRIGGER:0:10' # name:maxDelayMs:cycleTimeMs
-      - '.superDuperInt'
+    router: "${ADS_ROUTER:}"  # empty: TwinCAT's router on this machine; or ams+device:TcRouter, or an ads_router label
+    log_level: warn # trace, debug, info, warn, error, disabled
+    targets:
+      - address: "${ADS_TARGET_NET_ID:192.168.1.100.1.1}:${ADS_TARGET_PORT:851}"  # Net ID:port; 851 for TwinCAT 3, 801 for TwinCAT 2
+        mode: notification  # or interval
+        defaults: { cycle_time: 100ms, max_delay: 100ms }
+        symbols:
+          - name: 'MAIN.MYBOOL'
+          - name: 'MAIN.MYTRIGGER'
+            max_delay: 0ms
+            cycle_time: 10ms
+          - name: '.superDuperInt'
 
 pipeline:
   processors:
