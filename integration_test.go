@@ -42,6 +42,10 @@ type plcEnv struct {
 	ip, netID string
 	port      int
 	local     bool
+	// hostAMS is the in-process router's Net ID in peer mode (ADS_HOST_AMS);
+	// empty derives it from the local address. Set it when the far router has
+	// a route for another Net ID, or one for this host's own TwinCAT.
+	hostAMS string
 }
 
 // loadDotEnv sets KEY=VALUE pairs from path that are not already in the
@@ -87,6 +91,7 @@ func integrationEnv(t *testing.T) plcEnv {
 		e.port = p
 	}
 	e.local, _ = strconv.ParseBool(os.Getenv("ADS_LOCAL_MODE"))
+	e.hostAMS = os.Getenv("ADS_HOST_AMS")
 	return e
 }
 
@@ -108,9 +113,13 @@ func controlSession(t *testing.T, e plcEnv) *plc.RuntimeService {
 	} else {
 		var r peerRouter
 		var release func()
-		r, release, err = peers.acquire(ctx, peerCfg{
-			url: "ams://" + net.JoinHostPort(e.ip, "48898"), host: e.ip, targetNetID: netID,
-		}, nil)
+		cfg := peerCfg{url: "ams://" + net.JoinHostPort(e.ip, "48898"), host: e.ip, targetNetID: netID}
+		if e.hostAMS != "" {
+			if cfg.hostNetID, err = ams.ParseNetID(e.hostAMS); err != nil {
+				t.Fatalf("ADS_HOST_AMS: %v", err)
+			}
+		}
+		r, release, err = peers.acquire(ctx, cfg, nil)
 		if errors.Is(err, amsrouter.ErrTakeover) {
 			t.Skipf("peer mode needs a host without a TwinCAT router: %v", err)
 		}

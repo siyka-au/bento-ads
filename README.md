@@ -129,6 +129,13 @@ The input reaches the PLC in one of two ways:
   per remote IP and the in-process router would take over TwinCAT's: use local
   mode there.
 
+  On a host that has TwinCAT installed but stopped, `hostAMS: auto` usually
+  gives TwinCAT's own Net ID (the IP plus `.1.1`). The PLC may then hold a
+  route for that Net ID that makes it answer on a connection it opens back to
+  this host, which nothing accepts, so every request times out. Set `hostAMS`
+  to a Net ID the PLC has a plain route for, or register one with
+  `routeUsername`/`routePassword`.
+
 The fields are:
 
 | Field | Default | Description |
