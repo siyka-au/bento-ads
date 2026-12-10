@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"log/slog"
 	"net/netip"
-	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -113,12 +112,6 @@ func symbolMetaFrom(v plc.SymbolView) symbolMeta {
 		dataType: v.DataType, baseType: v.BaseTypeName(), size: v.Length,
 		rangeMin: v.RangeMin, rangeMax: v.RangeMax,
 	}
-}
-
-var unsafeChars = regexp.MustCompile(`[^a-zA-Z0-9_-]`)
-
-func sanitize(s string) string {
-	return unsafeChars.ReplaceAllString(s, "_")
 }
 
 //------------------------------------------------------------------------------
@@ -887,7 +880,7 @@ func (t *target) makeMessage(symbol string, value any, ts time.Time) *service.Me
 	msg := service.NewMessage(nil)
 	msg.SetStructuredMut(toBento(value, t.conf.enums))
 	msg.MetaSet("ads_target", t.label)
-	msg.MetaSet("symbol_name", sanitize(symbol))
+	msg.MetaSet("symbol_name", symbol)
 	msg.MetaSet("timestamp", ts.Format(time.RFC3339Nano))
 	if m, ok := t.meta[symbol]; ok {
 		msg.MetaSet("data_type", m.dataType)

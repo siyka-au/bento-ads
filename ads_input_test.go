@@ -563,7 +563,7 @@ func TestMakeMessage_Metadata(t *testing.T) {
 	if v, _ := msg.MetaGet("ads_target"); v != "127.0.0.1.1.1:851" {
 		t.Errorf("ads_target = %q", v)
 	}
-	if v, _ := msg.MetaGet("symbol_name"); v != "MAIN_x" {
+	if v, _ := msg.MetaGet("symbol_name"); v != "MAIN.x" {
 		t.Errorf("symbol_name = %q", v)
 	}
 	v, ok := msg.MetaGet("timestamp")

@@ -35,6 +35,10 @@ Needs the bento fork's plugin resources (`siyka/plugin-resources`).
   `ads.target.port` attributes are replaced by `ads.router` and `ads.target`.
 - Integration tests: `ADS_TARGET_IP`, `ADS_LOCAL_MODE` and `ADS_HOST_AMS` are
   replaced by `ADS_ROUTER`, `ADS_PEER` and `ADS_ROUTER_NET_ID`.
+- `symbol_name` metadata is the symbol's name as declared (`MAIN.x`), not
+  with every character outside `[a-zA-Z0-9_-]` replaced by `_` (`MAIN_x`). A
+  config that needs the old form converts it with a mapping:
+  `meta symbol_name = meta("symbol_name").re_replace_all("[^a-zA-Z0-9_-]", "_")`.
 
 ### Changed
 

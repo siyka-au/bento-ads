@@ -341,6 +341,17 @@ nanoseconds: the PLC's own time for notifications, and the start of the read for
 interval reads. It is metadata, so the body is unchanged. To put it in the
 payload, map it in the pipeline, e.g. `root.timestamp = meta("timestamp")`.
 
+`symbol_name` is the symbol's name as declared, dots included
+(`Main.mach.heater.status`). Where an output needs other characters, convert it
+in the pipeline, e.g. every character outside `[a-zA-Z0-9_-]` to `_`:
+
+```yaml
+pipeline:
+  processors:
+    - mapping: |
+        meta symbol_name = meta("symbol_name").re_replace_all("[^a-zA-Z0-9_-]", "_")
+```
+
 go-ads returns values as Go types; the input converts them to Bento's own types
 and does no further formatting:
 

@@ -375,7 +375,7 @@ func wantRangeMeta(field string) (min, max string) {
 func checkScalars(t *testing.T, seed uint32, got map[string]sample) {
 	t.Helper()
 	for _, c := range topLevelCases {
-		s, ok := got[sanitize(fb+c.field)]
+		s, ok := got[fb+c.field]
 		if !ok {
 			t.Errorf("%s: no message", c.field)
 			continue
@@ -409,7 +409,7 @@ func TestIntegrationScalarsInterval(t *testing.T) {
 			setSeed(t, ctl, seed)
 			// Only a batch read after the seed landed counts.
 			got := collect(t, in, symbols, func(name string, v any) bool {
-				return name != sanitize(fb+"nUdintVar") || v == seed
+				return name != fb+"nUdintVar" || v == seed
 			})
 			checkScalars(t, seed, got)
 		})
@@ -428,7 +428,7 @@ func TestIntegrationScalarsNotification(t *testing.T) {
 	setSeed(t, ctl, seed)
 	got := collect(t, in, symbols, func(name string, v any) bool {
 		for _, c := range topLevelCases {
-			if sanitize(fb+c.field) == name {
+			if fb+c.field == name {
 				return reflect.DeepEqual(v, toBento(c.value(seed), enumModeNumber))
 			}
 		}
@@ -447,8 +447,8 @@ func TestIntegrationNotificationInitialSample(t *testing.T) {
 	in := newIntegrationInput(t, e, res, "notification", "", symbols)
 	got := collect(t, in, symbols, nil)
 	want := map[string]any{
-		sanitize(fb + "nUdintVar"): uint32(7),
-		sanitize(fb + "tTimeVar"):  int64(7 * time.Millisecond),
+		fb + "nUdintVar": uint32(7),
+		fb + "tTimeVar":  int64(7 * time.Millisecond),
 	}
 	for name, w := range want {
 		if s, ok := got[name]; !ok {
@@ -467,7 +467,7 @@ func TestIntegrationIntervalPartialFailure(t *testing.T) {
 	good := fb + "nUdintVar"
 	in := newIntegrationInput(t, e, res, "interval", "", []string{good, fb + "doesNotExist"})
 	got := collect(t, in, []string{good}, nil)
-	if v := got[sanitize(good)].value; v != uint32(5) {
+	if v := got[good].value; v != uint32(5) {
 		t.Errorf("%s = %#v alongside a bad symbol, want uint32(5)", good, v)
 	}
 }
@@ -480,7 +480,7 @@ func TestIntegrationStruct(t *testing.T) {
 	sym := fb + "stStructVar"
 	in := newIntegrationInput(t, e, res, "interval", "load_symbols: true", []string{sym})
 	got := collect(t, in, []string{sym}, nil)
-	s, ok := got[sanitize(sym)]
+	s, ok := got[sym]
 	if !ok {
 		t.Fatal("no message for struct")
 	}
@@ -523,7 +523,7 @@ func TestIntegrationArrays(t *testing.T) {
 		want2[a] = row
 	}
 	for sym, want := range map[string][]any{arr1: want1, arr2d: want2} {
-		if v := got[sanitize(sym)].value; !reflect.DeepEqual(v, want) {
+		if v := got[sym].value; !reflect.DeepEqual(v, want) {
 			t.Errorf("%s = %#v, want %#v", sym, v, want)
 		}
 	}
