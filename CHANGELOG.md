@@ -2,6 +2,15 @@
 
 Notable changes to bento-ads, grouped by topic.
 
+## Soak test
+
+- `soak/run-soak.ps1` runs bento-ads for a set time (24 h by default) with a
+  given config and env file. It builds the binary as `deploy.ps1` does, keeps
+  the machine awake, and writes the data, the log, a per-minute process
+  sample and the run details to a run directory.
+- `soak/analyze-soak.ps1` summarises a run directory: gaps per symbol, every
+  distinct WARN and ERROR, and the memory, handle and thread trend.
+
 ## Deploy script: blocks sent over stdin
 
 - `deploy.ps1` sends each remote step's script over ssh's stdin, not on the
