@@ -260,7 +260,7 @@ try {
         $remoteScript = New-RemoteBlockScript -Block $noisyBlock -BlockParams @{} -Sentinel $sentinel
         $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($remoteScript))
         $stderrFile = Join-Path $TempRoot 'noisy-block-stderr.txt'
-        $stdout = @(& powershell.exe -NoProfile -NonInteractive -EncodedCommand $encoded 2>$stderrFile)
+        $stdout = @($encoded | & powershell.exe -NoProfile -NonInteractive -EncodedCommand (Get-RemoteBootstrapEncoded) 2>$stderrFile)
         $exitCode = $LASTEXITCODE
         $stderrRaw = Get-Content -Path $stderrFile -Raw -ErrorAction SilentlyContinue
         Remove-Item -Path $stderrFile -ErrorAction SilentlyContinue

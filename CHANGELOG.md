@@ -2,6 +2,14 @@
 
 Notable changes to bento-ads, grouped by topic.
 
+## Deploy script: blocks sent over stdin
+
+- `deploy.ps1` sends each remote step's script over ssh's stdin, not on the
+  command line. Windows' sshd cuts a remote command line off at about 8191
+  characters, and the Inventory, Apply and Verify steps encode to more, so
+  every deploy failed at Inventory with "Missing closing '}'", before changing
+  anything.
+
 ## Routers, targets and the ads_router resource
 
 The input now connects to a local AMS router and reads any number of PLC
