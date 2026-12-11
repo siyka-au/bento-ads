@@ -47,6 +47,27 @@ if (Test-Path $runJson) {
     Say
 }
 
+# --- reading ---
+# Reads a text file line by line: gzipped when it ends in .gz, else with
+# shared read, since bento-ads may still have it open for writing.
+function Read-Lines([string]$Path) {
+    if ($Path.EndsWith('.gz')) {
+        $fs = [IO.File]::OpenRead($Path)
+        try {
+            $gz = [IO.Compression.GZipStream]::new($fs, [IO.Compression.CompressionMode]::Decompress)
+            $sr = [IO.StreamReader]::new($gz)
+            while ($null -ne ($l = $sr.ReadLine())) { $l }
+        } finally { $fs.Dispose() }
+    } else {
+        # Shared read: the live log may still be open for writing.
+        $fs = [IO.FileStream]::new($Path, 'Open', 'Read', 'ReadWrite')
+        try {
+            $sr = [IO.StreamReader]::new($fs)
+            while ($null -ne ($l = $sr.ReadLine())) { $l }
+        } finally { $fs.Dispose() }
+    }
+}
+
 # --- data ------------------------------------------------------------------
 $dataFile = Join-Path $RunDir 'data.jsonl'
 $symRe = [regex]'"symbol":"([^"]*)"'
@@ -56,7 +77,7 @@ $gaps = [Collections.Generic.List[object]]::new()
 $bad = 0
 $lines = 0
 if (Test-Path $dataFile) {
-    foreach ($line in [IO.File]::ReadLines($dataFile)) {
+    foreach ($line in (Read-Lines $dataFile)) {
         $lines++
         $s = $symRe.Match($line); $t = $tsRe.Match($line)
         if (-not ($s.Success -and $t.Success)) { $bad++; continue }
@@ -95,23 +116,6 @@ if ($stats.Count -gt 0) {
 Say
 
 # --- log -------------------------------------------------------------------
-function Read-LogLines([string]$Path) {
-    if ($Path.EndsWith('.gz')) {
-        $fs = [IO.File]::OpenRead($Path)
-        try {
-            $gz = [IO.Compression.GZipStream]::new($fs, [IO.Compression.CompressionMode]::Decompress)
-            $sr = [IO.StreamReader]::new($gz)
-            while ($null -ne ($l = $sr.ReadLine())) { $l }
-        } finally { $fs.Dispose() }
-    } else {
-        # Shared read: the live log may still be open for writing.
-        $fs = [IO.FileStream]::new($Path, 'Open', 'Read', 'ReadWrite')
-        try {
-            $sr = [IO.StreamReader]::new($fs)
-            while ($null -ne ($l = $sr.ReadLine())) { $l }
-        } finally { $fs.Dispose() }
-    }
-}
 $levelRe = [regex]'\blevel=(\w+)'
 $msgRe = [regex]'\bmsg="((?:[^"\\]|\\.)*)"'
 $timeRe = [regex]'^time=(\S+)'
@@ -119,7 +123,7 @@ $levels = @{}
 $issues = @{}
 $logFiles = @(Get-ChildItem -Path $RunDir -Filter 'bento-ads*.log*' | Sort-Object LastWriteTime)
 foreach ($f in $logFiles) {
-    foreach ($line in (Read-LogLines $f.FullName)) {
+    foreach ($line in (Read-Lines $f.FullName)) {
         $lv = $levelRe.Match($line)
         if (-not $lv.Success) { continue }
         $level = $lv.Groups[1].Value.ToUpperInvariant()
