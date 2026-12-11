@@ -158,7 +158,11 @@ func controlSession(t *testing.T, e plcEnv, r *adsRouter) *plc.RuntimeService {
 	if err != nil {
 		t.Fatalf("control connection: %v", err)
 	}
-	sess, err := plc.Connect(ctx, conn.System(e.target.NetID).Port(e.target.Port))
+	t.Cleanup(func() { _ = conn.Close() }) // after the Runtime's Close: the test owns conn
+	if err := conn.Connect(ctx); err != nil {
+		t.Fatalf("control dial: %v", err)
+	}
+	sess, err := plc.NewRuntimeService(ctx, conn.System(e.target.NetID).Port(e.target.Port))
 	if err != nil {
 		t.Fatalf("control connect: %v", err)
 	}

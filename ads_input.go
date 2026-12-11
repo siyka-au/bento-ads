@@ -649,9 +649,16 @@ func (t *target) life() (connected bool, err error) {
 	if err != nil {
 		return false, err
 	}
-	// plc.Connect dials conn and owns it from here on (it closes it on failure).
+	// Each life owns its Connection, a fresh one with a fresh AMS port: the Runtime
+	// is handed a Service of it and never closes it, so the life does, after the
+	// Runtime (the defers run in reverse).
+	defer func() { _ = conn.Close() }()
 	ctx, cancel := context.WithTimeout(in.ctx, connectTimeout)
-	rt, err := plc.Connect(ctx, conn.System(t.conf.addr.NetID).Port(t.conf.addr.Port),
+	if err := conn.Connect(ctx); err != nil {
+		cancel()
+		return false, err
+	}
+	rt, err := plc.NewRuntimeService(ctx, conn.System(t.conf.addr.NetID).Port(t.conf.addr.Port),
 		plc.WithLogger(in.adsLog),
 		plc.WithOnRuntimeStateChange(func(_, to ams.State) { t.setPLCState(to) }),
 	)
