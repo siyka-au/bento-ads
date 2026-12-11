@@ -28,6 +28,9 @@
     service.instance.id in Grafana. Default induction-bender-01-soak.
 .PARAMETER SampleSeconds
     Seconds between samples. Default 60.
+.PARAMETER AllowOthers
+    Run even if bento-ads is already running here (another soak, say). The
+    config must not need the same HTTP port: set http.enabled false.
 .EXAMPLE
     pwsh soak/run-soak.ps1
 .EXAMPLE
@@ -40,7 +43,8 @@ param(
     [string]$EnvFile = '.env.induction-bender-01',
     [string]$OutRoot = (Join-Path $env:LOCALAPPDATA 'bento-ads\soak'),
     [string]$InstanceId = 'induction-bender-01-soak',
-    [int]$SampleSeconds = 60
+    [int]$SampleSeconds = 60,
+    [switch]$AllowOthers
 )
 
 $ErrorActionPreference = 'Stop'
@@ -51,8 +55,8 @@ try {
         if (-not (Test-Path $f)) { throw "not found: $f" }
     }
     $others = @(Get-Process bento-ads -ErrorAction SilentlyContinue)
-    if ($others.Count -gt 0) {
-        throw "bento-ads is already running here (pid(s) $($others.Id -join ', ')); stop it first, so the soak is the only client"
+    if ($others.Count -gt 0 -and -not $AllowOthers) {
+        throw "bento-ads is already running here (pid(s) $($others.Id -join ', ')); stop it first, so the soak is the only client, or pass -AllowOthers"
     }
 
     $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
