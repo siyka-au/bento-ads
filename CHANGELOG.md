@@ -2,6 +2,15 @@
 
 Notable changes to bento-ads, grouped by topic.
 
+## One ADS Connection per target, kept across Runtimes
+
+- A target's Runtime that ends (a PLC download, a TwinCAT restart) is
+  replaced on the same Connection, which is dialled again only when it went
+  down. Before, each new Runtime made a new Connection, and in local mode a
+  new AMS port on the router. The Connection closes with the input.
+- Built on go-ads D51 (`plc.Connect` removed; `plc.NewRuntimeService` on a
+  Service of a Connection the caller owns).
+
 ## Soak test
 
 - `soak/run-soak.ps1` runs bento-ads for a set time (24 h by default) with a

@@ -571,7 +571,8 @@ func (in *adsInput) ReadBatch(ctx context.Context) (service.MessageBatch, servic
 	}
 }
 
-// Close stops every target and waits for them to close their Runtimes.
+// Close stops every target and waits for them to close their Runtimes and
+// Connections.
 func (in *adsInput) Close(ctx context.Context) error {
 	in.closeOnce.Do(func() {
 		close(in.done)
@@ -609,6 +610,10 @@ type target struct {
 	// lost is set when a Runtime ended and cleared by the next successful
 	// connect: it tells a reconnect from the first connect.
 	lost bool
+
+	// conn is the target's Connection, owned by run: kept across Runtimes, dialled
+	// again when it is down, closed when run returns (go-ads D51).
+	conn *adsclient.Connection
 }
 
 // run connects the target, reads it until its Runtime ends, and does it again,
@@ -616,6 +621,11 @@ type target struct {
 func (t *target) run() {
 	in := t.in
 	defer in.wg.Done()
+	defer func() {
+		if t.conn != nil {
+			_ = t.conn.Close()
+		}
+	}()
 	wait := targetRetryInitial
 	for {
 		connected, err := t.life()
@@ -642,21 +652,23 @@ func (t *target) run() {
 }
 
 // life is one Runtime of the target: connect, read until the Runtime ends or the
-// input closes, then close it. connected says whether the connect succeeded.
+// input closes, then close it. connected says whether the connect succeeded. The
+// Connection outlives the Runtime: a Runtime that ends (a download, a restart) is
+// replaced on the same socket, which is dialled again only when it went down.
 func (t *target) life() (connected bool, err error) {
 	in := t.in
-	conn, err := in.newConnection()
-	if err != nil {
-		return false, err
+	if t.conn == nil || t.conn.State() == adsclient.Closed {
+		if t.conn, err = in.newConnection(); err != nil {
+			return false, err
+		}
 	}
-	// Each life owns its Connection, a fresh one with a fresh AMS port: the Runtime
-	// is handed a Service of it and never closes it, so the life does, after the
-	// Runtime (the defers run in reverse).
-	defer func() { _ = conn.Close() }()
+	conn := t.conn
 	ctx, cancel := context.WithTimeout(in.ctx, connectTimeout)
-	if err := conn.Connect(ctx); err != nil {
-		cancel()
-		return false, err
+	if conn.State() != adsclient.Connected { // Connect on a live Connection redials it
+		if err := conn.Connect(ctx); err != nil {
+			cancel()
+			return false, err
+		}
 	}
 	rt, err := plc.NewRuntimeService(ctx, conn.System(t.conf.addr.NetID).Port(t.conf.addr.Port),
 		plc.WithLogger(in.adsLog),
